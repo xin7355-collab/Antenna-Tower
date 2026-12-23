@@ -180,13 +180,23 @@
     if (t && t.trueAlt != null && t.trueAlt !== '' && isFinite(t.trueAlt)) {
       return Number(t.trueAlt);
     }
-    const ant = (t && t.antenna != null && isFinite(t.antenna)) ? Number(t.antenna) : defaultAntenna;
+    // 山峰與標註沒有塔，不能套用預設天線高 —— 否則每座山都會多出 6 m
+    const none = t && (t.type === 'peak' || t.type === 'marker') ? 0 : defaultAntenna;
+    const ant = (t && t.antenna != null && isFinite(t.antenna)) ? Number(t.antenna) : none;
     return ((t && t.alt) || 0) + ant;
   }
 
   /** 是否採用了「真實高度」覆蓋 */
   function usesTrueAlt(t) {
     return !!(t && t.trueAlt != null && t.trueAlt !== '' && isFinite(t.trueAlt));
+  }
+
+  /**
+   * 海拔是不是真的知道。alt 為 null／空白代表「還沒查到」：targetTopAlt 這時
+   * 只能當 0 來算，畫面上不可以把那個 0 當成真的高度顯示，也不能據此說「已對準」。
+   */
+  function altKnown(t) {
+    return usesTrueAlt(t) || !!(t && t.alt != null && t.alt !== '' && isFinite(t.alt));
   }
 
   /**
@@ -208,7 +218,7 @@
     destination, samplePath,
     earthBulge, radioHorizonKm, fresnelRadius, elevationAngle,
     fsplDb, diffractionV, knifeEdgeLossDb,
-    targetTopAlt, usesTrueAlt,
+    targetTopAlt, usesTrueAlt, altKnown,
     fmtDistance,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

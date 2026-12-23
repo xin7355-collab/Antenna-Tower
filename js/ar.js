@@ -712,7 +712,9 @@
         const dist = Geo.distance(me, t);
         if (dist < Geo.SAME_PLACE_M) return;           // 就在腳下，沒有方向可標
         const tgtTop = Geo.targetTopAlt(t, st.settings.tgtAntenna);
-        const elev = Geo.elevationAngle(obsAlt, tgtTop, dist, st.settings.withCurvature, K_DISPLAY);
+        // 海拔還不知道就先放在地平線上，不要拿 0 去算仰角、也不要寫成 0 m
+        const known = Geo.altKnown(t);
+        const elev = known ? Geo.elevationAngle(obsAlt, tgtTop, dist, st.settings.withCurvature, K_DISPLAY) : 0;
         const pt = proj(brg, elev);
         if (!onScreen(pt, 30, 60)) return;
         const selected = t.id === st.selectedId;
@@ -723,11 +725,11 @@
         const gcolor = global.Groups ? Groups.colorOf(t) : '#9fb0c0';
         // 被更近的稜線擋住、肉眼看不到？用輪廓的觀測高度重算仰角，
         // 與稜線同一個基準比較才公平。
-        const behind = canHide && E.skylineHides(sl, brg, dist,
+        const behind = known && canHide && E.skylineHides(sl, brg, dist,
           Geo.elevationAngle(sl.obsAlt, tgtTop, dist, true, K_DISPLAY)) === true;
         const sub = isMarker
           ? `${Geo.fmtDistance(dist)}${t.note ? ' · ' + t.note : ''}`
-          : `${Math.round(tgtTop)} m · ${Geo.fmtDistance(dist)}`;
+          : `${known ? Math.round(tgtTop) + ' m' : this._altPending(t)} · ${Geo.fmtDistance(dist)}`;
         cand.push({
           id: t.id, name: (isMarker && t.icon ? t.icon + ' ' : '') + t.name,
           kind: t.type, selected, status, stick: true, custom: !!t.custom, behind,
@@ -894,11 +896,16 @@
         return;
       }
       const obsAlt = (me.alt || 0) + (me.antenna || 0);
-      const elev = Geo.elevationAngle(obsAlt, Geo.targetTopAlt(target, st.settings.tgtAntenna), dist, st.settings.withCurvature, K_DISPLAY);
+      // 任一方海拔還不知道：仰角算不出來，只引導方位，也不能說「已對準」
+      const known = Geo.altKnown(target) && Geo.altKnown(me);
+      const elev = known
+        ? Geo.elevationAngle(obsAlt, Geo.targetTopAlt(target, st.settings.tgtAntenna), dist, st.settings.withCurvature, K_DISPLAY)
+        : this.pitch;
       const dAz = ((brg - this.heading + 540) % 360) - 180; // 正=目標在右
       const dEl = elev - this.pitch;                          // 正=需抬高
-      const azOK = Math.abs(dAz) <= 3, elOK = Math.abs(dEl) <= 1;
-      const elMsg = elOK ? '✅ 對準' : (dEl > 0 ? '抬高 ▲ ' + Math.abs(dEl).toFixed(1) + '°' : '壓低 ▼ ' + Math.abs(dEl).toFixed(1) + '°');
+      const azOK = Math.abs(dAz) <= 3, elOK = known && Math.abs(dEl) <= 1;
+      const elMsg = !known ? this._altPending(Geo.altKnown(target) ? me : target)
+        : elOK ? '✅ 對準' : (dEl > 0 ? '抬高 ▲ ' + Math.abs(dEl).toFixed(1) + '°' : '壓低 ▼ ' + Math.abs(dEl).toFixed(1) + '°');
       const azMsg = azOK ? '✅ 對準' : (dAz > 0 ? '右轉 ▶ ' + Math.abs(Math.round(dAz)) + '°' : '左轉 ◀ ' + Math.abs(Math.round(dAz)) + '°');
       // 目標在螢幕上的方向向量（右、下為正），用來畫指向箭頭
       const pt = proj ? proj(brg, elev) : { front: false };
@@ -928,7 +935,7 @@
       this.$aimhud.innerHTML =
         `<div class="hud-name">${hudArrow}🎯 ${target.name} · ${Geo.fmtDistance(dist)}</div>` +
         `<div class="hud-row ${elOK ? 'hud-ok' : ''}"><span class="hud-k">仰角</span>` +
-        `目前 <b>${deg1(this.pitch)}°</b> → 目標 <b>${deg1(elev)}°</b>` +
+        `目前 <b>${deg1(this.pitch)}°</b> → 目標 <b>${known ? deg1(elev) + '°' : '—'}</b>` +
         `<span class="hud-d">${elMsg}</span></div>` +
         `<div class="hud-row ${azOK ? 'hud-ok' : ''}"><span class="hud-k">方位</span>` +
         `目前 <b>${Math.round(this.heading) % 360}°</b> → 目標 <b>${Math.round(brg) % 360}° ${Geo.compass8(brg)}</b>` +
@@ -939,6 +946,12 @@
       const band = this._arrowBand(H, key);
       this._blocks.push(band.hud, band.ctl);
       this._paintDirArrow(target, offscreen && !locked, theta, W, H, dAz, dEl, band);
+    }
+
+    /** 還不知道海拔時的字樣（state.altFail 由 app.js 的補查流程維護） */
+    _altPending(t) {
+      const f = this.state && this.state.altFail;
+      return (t.type === 'me' ? '你的' : '') + (f && f.has(t.id) ? '海拔未知' : '海拔查詢中');
     }
 
     /** HUD 底部的一行說明：目前的方位可不可以相信 */
@@ -1035,7 +1048,8 @@
                    : '<div class="ro-line"><span class="ro-clear">✓ 視線淨空</span></div>')
         : (behind ? '<div class="ro-line"><span class="ro-blocked">⛰️ 被前方山稜擋住，肉眼看不到</span></div>' : '');
       const top = Geo.targetTopAlt(t, (this.state && this.state.settings.tgtAntenna) || 0);
-      const altTxt = Geo.usesTrueAlt(t)
+      const known = Geo.altKnown(t);
+      const altTxt = !known ? this._altPending(t) : Geo.usesTrueAlt(t)
         ? `真實高度：${Math.round(top).toLocaleString()} m`
         : `海拔：${Math.round(top).toLocaleString()} m`;
       const grp = global.Groups ? Groups.nameOf(t) : '';
@@ -1046,7 +1060,7 @@
       if (this.root.clientHeight < 480) return los + `<div class="ro-line">${altTxt}${grp ? '　群組：' + grp : ''}</div>`;
       return `<div class="ro-name">${(t.type === 'marker' && t.icon ? t.icon + ' ' : '')}${t.name}</div>` +
         `<div class="ro-line">${altTxt}　距離：${Geo.fmtDistance(dist)}</div>` +
-        `<div class="ro-line">方位：${Math.round(brg)}° ${Geo.compass8(brg)}　仰角：${elev.toFixed(1)}°</div>` +
+        `<div class="ro-line">方位：${Math.round(brg)}° ${Geo.compass8(brg)}　仰角：${known ? elev.toFixed(1) + '°' : '—'}</div>` +
         los + meta;
     }
 

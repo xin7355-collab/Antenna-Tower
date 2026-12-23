@@ -22,15 +22,29 @@ body { display: flex; flex-direction: column; background: #0e1116; color: #e8ecf
 .panel { background: #12171e; border-left: 1px solid #2a313b; overflow-y: auto; padding: 12px; }
 .me-box { background: #1a2029; border: 1px solid #2a313b; border-radius: 10px; padding: 10px; }
 .me-title { font-weight: 700; display: flex; align-items: center; gap: 8px; }
-.me-title button { margin-left: auto; background: #2f6fff; color: #fff; border: 0; border-radius: 6px; padding: 4px 10px; cursor: pointer; }
+.me-title button { background: #2f6fff; color: #fff; border: 0; border-radius: 6px; padding: 4px 10px; cursor: pointer; }
+.me-title .ghost { margin-left: auto; background: #222a35; color: #cdd6df; border: 1px solid #333e4b; }
 .me-coord { font-size: 12px; color: #9fb0c0; margin-top: 6px; }
+.me-warn { font-size: 12px; color: #f5b942; line-height: 1.5; margin-top: 4px; }
+.me-warn:empty { display: none; }
+
+/* 新增站臺／標註：選地點 → 看海拔和距離 → 決定加成什麼 */
+.add-box { background: #1a2029; border: 1px solid #2a313b; border-radius: 10px; padding: 10px; margin-top: 10px; }
+.add-title { font-weight: 700; }
+.add-src { display: flex; gap: 6px; margin-top: 6px; }
+.add-src button { flex: 1; background: #222a35; color: #cdd6df; border: 1px solid #333e4b; border-radius: 6px;
+  padding: 6px; font-size: 12px; cursor: pointer; }
+.add-src button:disabled, .me-title button:disabled { opacity: .6; cursor: default; }
+/* 固定高度：海拔查到前後字數不同，下面的按鈕不可以在手指底下跳動 */
+.add-preview { font-size: 12px; line-height: 1.55; color: #9fb0c0; margin-top: 8px; min-height: 37px; }
+.add-preview b, .mp-info b { color: #e8ecf1; }
+.add-preview .warn, .mp-info .warn, .ed-eff .warn { color: #f5b942; }
 
 .paste-row { display: flex; gap: 6px; margin-top: 8px; }
 .paste-row input { flex: 1; min-width: 0; background: #12171e; color: #e8ecf1; border: 1px solid #333e4b; border-radius: 6px; padding: 5px 8px; font-size: 12px; }
 .paste-btns { display: flex; gap: 6px; margin-top: 6px; }
 .paste-btns button { flex: 1; border: 0; border-radius: 6px; padding: 6px; font-size: 12px; cursor: pointer; }
-.paste-btns #btn-paste { background: #2f6fff; color: #fff; }
-.paste-btns #btn-addstation { background: #26344a; color: #cfe0f5; border: 1px solid #33507a; }
+.paste-btns #btn-addstation, .mp-btns [data-k="station"] { background: #2f6fff; color: #fff; border: 1px solid #2f6fff; }
 .aim-hint { font-size: 12px; color: #ffe27a; line-height: 1.5; margin-bottom: 6px; }
 .aim-hint:empty { display: none; }
 .data-btns { display: flex; gap: 6px; margin-top: 8px; }
@@ -278,13 +292,17 @@ body.ar-full-active { overflow: hidden; }
 .ui-input { width: 100%; margin-top: 10px; background: #12171e; color: #e8ecf1;
   border: 1px solid #3a4757; border-radius: 8px; padding: 10px; font-size: 16px; }
 .ui-btns { display: flex; gap: 8px; margin-top: 14px; }
+.ui-btns.stack { flex-direction: column; }
+.ui-btns.stack .ui-btn { flex: none; }
+.ui-err { font-size: 13px; color: #f5b942; line-height: 1.5; margin-top: 8px; }
+.ui-err:empty { display: none; }
 .ui-btn { flex: 1; border: 1px solid #333e4b; background: #222a35; color: #cdd6df;
   border-radius: 8px; padding: 10px; font-size: 14px; cursor: pointer; }
 .ui-btn.primary { background: #2f6fff; border-color: #2f6fff; color: #fff; font-weight: 700; }
 .ui-btn.danger { background: #431a1a; border-color: #6b2626; color: #ff8080; font-weight: 700; }
 .ui-toast { position: fixed; left: 50%; transform: translateX(-50%);
-  bottom: calc(24px + env(safe-area-inset-bottom, 0px)); pointer-events: auto;
-  max-width: min(88vw, 420px); background: rgba(16,22,30,.95); color: #e8ecf1;
+  bottom: calc(24px + env(safe-area-inset-bottom, 0px)); pointer-events: none;   /* 不可擋住底下的按鈕 */
+  width: max-content; max-width: min(88vw, 420px); background: rgba(16,22,30,.95); color: #e8ecf1;
   border: 1px solid #38424f; border-radius: 10px; padding: 10px 14px; font-size: 13px;
   line-height: 1.5; box-shadow: 0 8px 24px rgba(0,0,0,.45); transition: opacity .3s, transform .3s; }
 .ui-toast + .ui-toast { bottom: calc(78px + env(safe-area-inset-bottom, 0px)); }
@@ -311,12 +329,7 @@ body.ar-full-active { overflow: hidden; }
 .tgt-group i { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
 .tgt-group b { margin-left: auto; color: #6b7a89; font-weight: 600; }
 
-/* 地圖點擊新增什麼 */
-.clickadds { margin-top: 7px; font-size: 11px; }
-.clickadds label { display: flex; align-items: center; gap: 6px; color: #9fb0c0; }
-.clickadds select { background: #12171e; color: #e8ecf1; border: 1px solid #333e4b;
-  border-radius: 6px; padding: 3px 6px; font-size: 11px; }
-.paste-btns #btn-addmarker { background: #4a2a44; color: #ffc8ef; border: 1px solid #7a4470; }
+.paste-btns #btn-addmarker, .mp-btns [data-k="marker"] { background: #4a2a44; color: #ffc8ef; border: 1px solid #7a4470; }
 
 /* ===== 山體輪廓 ===== */
 .skyline-box { background: #1a2029; border: 1px solid #2a313b; border-radius: 10px; padding: 10px; margin-bottom: 10px; }
@@ -338,7 +351,8 @@ body.ar-full-active { overflow: hidden; }
 /* 目標真實高度欄位 */
 .ed-grid .ed-wide { grid-column: 1 / -1; }
 .ed-grid .ed-wide small { color: #6b7a89; font-size: 10px; font-weight: 400; }
-.ed-eff { margin-top: 6px; font-size: 12px; color: #9fb0c0; }
+.ed-eff { margin-top: 6px; font-size: 12px; color: #9fb0c0; line-height: 1.6; }
+.ed-eff .mini2 { margin-left: 6px; }
 .ed-eff b { color: #7dffb0; }
 
 /* ===== 衛星清單 ===== */
@@ -398,6 +412,25 @@ span.hud-arrow.ok { color: #7dffb0; font-size: 16px; width: auto; height: auto; 
   background: rgba(47,111,255,.92); color: #fff; font-size: 12px; font-weight: 600; padding: 4px 12px;
   border-radius: 999px; display: none; pointer-events: none; }
 .map-rotated .map-follow-hint { display: block; }
+
+/* 點地圖 → 暫時標記＋資訊卡。右邊讓出控制鈕，下面露出地圖版權 */
+.map-pick { position: absolute; left: 8px; right: 62px; bottom: 20px; max-width: 380px; z-index: 1001; display: none;
+  background: rgba(20,26,35,.96); border: 1px solid #3a4656; border-radius: 12px; padding: 10px 12px;
+  color: #b8c6d4; font-size: 13px; line-height: 1.6; box-shadow: 0 6px 20px rgba(0,0,0,.45); }
+.map-pick.on { display: block; }
+.map-pick.up { bottom: auto; top: 42px; }
+.mp-info { padding-right: 34px; }
+.mp-x { position: absolute; right: 2px; top: 2px; width: 40px; height: 40px; background: none; border: 0; color: #9fb0c0;
+  font-size: 16px; cursor: pointer; }
+.mp-btns { display: flex; gap: 8px; margin-top: 8px; }
+.mp-btns button { flex: 1; min-height: 42px; border-radius: 8px; font-size: 14px; font-weight: 700; cursor: pointer; padding: 0 6px; }
+.mk-pick { position: absolute; width: 26px; height: 26px; transform: translate(-50%, -50%); border-radius: 50%;
+  border: 3px solid #ff9f2e; background: radial-gradient(circle, #ff9f2e 0 3px, rgba(255,159,46,.22) 4px);
+  box-shadow: 0 0 0 2px rgba(0,0,0,.45), inset 0 0 0 1px rgba(0,0,0,.35); }
+.map-pick-hint { position: absolute; left: 50%; top: 44px; transform: translateX(-50%); z-index: 1000; display: none;
+  background: #ff9f2e; color: #1a1200; font-size: 14px; font-weight: 700; padding: 6px 16px; border-radius: 999px;
+  white-space: nowrap; pointer-events: none; box-shadow: 0 2px 10px rgba(0,0,0,.4); }
+.map-picking .map-pick-hint { display: block; }
 /* 方向跟隨時：地圖容器以中心旋轉；標籤反轉回正立（--mk-rot 由 map.js 設定） */
 #map { transform-origin: 50% 50%; }
 .map-rotated .mk { transform: translate(-50%, -50%) rotate(var(--mk-rot, 0deg)); }

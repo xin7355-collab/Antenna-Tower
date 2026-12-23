@@ -26,6 +26,15 @@
   const esc = (s) => String(s == null ? '' : s)
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
+  // 同一次觸控已經由 bindTap 處理過，系統事後補送的 click 就要吃掉。它會落在「換上來的」
+  // 元素上：對話框才剛打開就被關掉，或卡片收起後點到底下的地圖。必須在最外層攔，
+  // 只看同一顆按鈕攔不到。程式自己呼叫的 el.click() 不算（isTrusted 為 false）。
+  let lastTouch = 0;
+  doc.addEventListener('touchstart', () => { lastTouch = 0; }, { capture: true, passive: true });
+  doc.addEventListener('click', (e) => {
+    if (e.isTrusted && Date.now() - lastTouch < 700) { e.stopPropagation(); e.preventDefault(); }
+  }, true);
+
   /**
    * 可靠的「點一下」綁定。
    * iOS（尤其是加入主畫面的獨立模式）對「觸控 → 合成 click」的轉換不可靠，
@@ -34,7 +43,7 @@
    * 手指有明顯位移（>12px，是在捲動）就不觸發。
    */
   function bindTap(el, fn, when) {
-    let sx = 0, sy = 0, movedFar = false, lastTouch = 0;
+    let sx = 0, sy = 0, movedFar = false;
     el.addEventListener('touchstart', (e) => {
       const t = e.touches[0];
       sx = t.clientX; sy = t.clientY; movedFar = false;
@@ -54,8 +63,6 @@
     });
     el.addEventListener('click', (e) => {
       if (when && !when(e)) return;
-      // 若合成 click 仍到達（部分平台不理會 preventDefault），別重複觸發
-      if (Date.now() - lastTouch < 700) return;
       fn(e);
     });
   }
@@ -68,6 +75,8 @@
    * @param opts.placeholder 輸入框提示
    * @param opts.buttons [{ label, value, kind }]，kind: 'primary'|'danger'|''
    * @param opts.cancelValue 點背景/Esc 時回傳的值
+   * @param opts.check   (輸入內容) → 錯誤說明；有說明就留在原地顯示，不關閉
+   * @param opts.stack   true = 按鈕直排（字比較長時）
    */
   function modal(opts) {
     const h = ensureHost();
@@ -80,8 +89,9 @@
         `<div class="ui-title">${esc(opts.title)}</div>` +
         (opts.body ? `<div class="ui-body">${esc(opts.body)}</div>` : '') +
         (hasInput ? `<input class="ui-input" type="text" value="${esc(opts.input)}" ` +
-          `placeholder="${esc(opts.placeholder || '')}" />` : '') +
-        `<div class="ui-btns">` +
+          `placeholder="${esc(opts.placeholder || '')}" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" />` +
+          `<div class="ui-err"></div>` : '') +
+        `<div class="ui-btns${opts.stack ? ' stack' : ''}">` +
         (opts.buttons || []).map((b, i) =>
           `<button data-i="${i}" class="ui-btn ${b.kind || ''}">${esc(b.label)}</button>`).join('') +
         `</div></div>`;
@@ -97,12 +107,15 @@
         resolve(v);
       };
       const cancel = () => done(opts.cancelValue !== undefined ? opts.cancelValue : null);
+      const press = (spec) => {
+        if (spec.value !== undefined) { done(spec.value); return; }
+        const err = input && opts.check ? opts.check(input.value) : '';
+        if (err) { wrap.querySelector('.ui-err').textContent = err; return; }
+        done(input ? input.value : true);
+      };
 
       wrap.querySelectorAll('.ui-btn').forEach((b) => {
-        bindTap(b, () => {
-          const spec = opts.buttons[Number(b.dataset.i)];
-          done(spec.value !== undefined ? spec.value : (input ? input.value : true));
-        });
+        bindTap(b, () => press(opts.buttons[Number(b.dataset.i)]));
       });
       // 點卡片外面 = 取消。條件限定目標是背景本身，
       // 按鈕/輸入框冒泡上來的事件完全不介入。
@@ -111,8 +124,7 @@
         if (e.key === 'Escape') { e.preventDefault(); cancel(); }
         else if (e.key === 'Enter' && input) {
           e.preventDefault();
-          const primary = (opts.buttons || []).find((b) => b.kind === 'primary');
-          done(primary && primary.value !== undefined ? primary.value : input.value);
+          press((opts.buttons || []).find((b) => b.kind === 'primary') || {});
         }
       };
       doc.addEventListener('keydown', onKey, true);
@@ -124,11 +136,11 @@
     });
   }
 
-  /** 詢問一段文字，取消回傳 null */
-  function ask(title, defaultValue = '', placeholder = '') {
+  /** 詢問一段文字，取消回傳 null。opts：{ body, okLabel, check } */
+  function ask(title, defaultValue = '', placeholder = '', opts = {}) {
     return modal({
-      title, input: defaultValue, placeholder, cancelValue: null,
-      buttons: [{ label: '取消', value: null }, { label: '確定', kind: 'primary' }],
+      title, input: defaultValue, placeholder, cancelValue: null, body: opts.body, check: opts.check,
+      buttons: [{ label: '取消', value: null }, { label: opts.okLabel || '確定', kind: 'primary' }],
     });
   }
 
@@ -158,5 +170,5 @@
     return el;
   }
 
-  global.UI = { modal, ask, confirm, alert, toast, bindTap };
+  global.UI = { modal, ask, confirm, alert, toast, bindTap, esc };
 })(typeof window !== 'undefined' ? window : globalThis);

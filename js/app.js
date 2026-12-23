@@ -20,6 +20,7 @@
     satellites: [],            // 即時衛星（ISS）方位仰角
     analysisById: {},          // id -> analyzePath 結果（快取）
     skyline: null,             // 天際線輪廓 { at, obsAlt, points }
+    altFail: new Set(),        // 海拔查過但查不到的 id（不存檔；AR 也用它決定顯示「查詢中」或「未知」）
     settings: {
       freqMHz: 145.7, obsAntenna: 3, tgtAntenna: 6, k: Geo.K_DEFAULT, withCurvature: true,
       eirpDbm: 37,      // 等效全向輻射功率（約 5 W）
@@ -59,8 +60,7 @@
 
   // 設定我的位置：立即更新畫面，高程與遮蔽在背景補上（不卡 UI）
   function setMyLocation(lat, lng) {
-    state.me.lat = lat;
-    state.me.lng = lng;
+    placeAt(state.me, lat, lng);
     state.analysisById = {};
     state.skyline = null;   // 換位置了，舊的山體輪廓不再適用
     saveSkyline();
@@ -68,11 +68,77 @@
     if (slEl) slEl.textContent = '';
     saveState();
     if (mapView.focus) mapView.focus(state.me);
-    render();                               // 立刻反應
-    Elevation.elevationAt(state.me).then((e) => {
-      if (e != null) { state.me.alt = Math.round(e); saveState(); renderPanel(); if (state.selectedId) select(state.selectedId); }
-    }).catch(() => {});
+    refreshSelected();                      // 立刻反應
+    fillAltitudes(true);
   }
+
+  // ---- 海拔補查 ----------------------------------------------------------
+  // alt = null 代表「還不知道」。以前新項目先填 0 再背景查，查不到就永遠是 0：
+  // 看起來像真的在海平面，仰角也跟著算錯，HUD 還會說「已對準」。現在不知道就顯示
+  // 「查詢中／未知」，並自動重試（隔一段時間、恢復連線、回到 App），也能手動重查。
+  // altSrc 記來源：'dem' 查到的、'user' 自己填的（填 0 也算數，不會被改掉）。
+  const ALT_RETRY_MS = [15000, 60000, 180000];
+  const altJobs = new Map();   // id -> 正在查的位置；查到一半被移走，舊結果就作廢
+  let altTimer = null, altTry = 0;
+
+  const posKey = (t) => `${t.lat},${t.lng}`;
+  // 我的位置沒有欄位可以自己改海拔，沒有來源的就是舊版留下的，可能還是上一個地點的，重查一次
+  const wantsAlt = (t) => t.alt == null || (t.type === 'me' && !t.altSrc);
+
+  /** 把一個項目放到新位置：舊地點的海拔不能沿用（自己填的，微調座標時保留） */
+  function placeAt(t, lat, lng) {
+    const tweak = t.altSrc === 'user' && Geo.distance(t, { lat, lng }) < 300;
+    t.lat = lat; t.lng = lng;
+    if (tweak) return;
+    t.alt = null;
+    delete t.altSrc;
+  }
+
+  /** 匯入或舊版存下的資料：空白、或來源不明的 0（舊版查不到就留 0），都當成還不知道 */
+  function adoptAlt(t) {
+    const v = t.alt == null || t.alt === '' ? NaN : Number(t.alt);
+    t.alt = isFinite(v) && (v !== 0 || t.altSrc) ? v : null;
+    return t;
+  }
+
+  /** 查海拔，查不到的填 null（不丟例外、最多等 20 秒）。一律用最清楚的圖磚，山頂才不會被抹平 */
+  function lookupAlts(points) {
+    const none = points.map(() => null);
+    const job = Elevation.fetchElevations(points, { zMin: 12, zMax: 12, maxRetry: 1, tolerateFailures: true })
+      .then((r) => r.map((v) => (v != null && isFinite(v) ? Math.round(v) : null)), () => none);
+    return Promise.race([job, new Promise((ok) => setTimeout(() => ok(none), 20000))]);
+  }
+
+  /** 把所有還不知道海拔的項目補齊。fresh=true：使用者剛做了什麼，重試次數重新算 */
+  async function fillAltitudes(fresh) {
+    if (fresh) altTry = 0;
+    clearTimeout(altTimer);
+    const todo = [state.me, ...allTargets()].filter((t) => wantsAlt(t) && altJobs.get(t.id) !== posKey(t));
+    if (todo.length) {
+      todo.forEach((t) => { altJobs.set(t.id, posKey(t)); state.altFail.delete(t.id); });
+      render();
+      for (let i = 0; i < todo.length; i += 20) {
+        const part = todo.slice(i, i + 20).map((t) => ({ t, key: posKey(t), lat: t.lat, lng: t.lng }));
+        const got = await lookupAlts(part);
+        let selected = false;
+        part.forEach(({ t, key }, j) => {
+          if (altJobs.get(t.id) === key) altJobs.delete(t.id);
+          if (!wantsAlt(t) || posKey(t) !== key) return;     // 查的途中自己填了，或又移走了
+          if (got[j] != null) { t.alt = got[j]; t.altSrc = 'dem'; }
+          else if (t.alt == null) state.altFail.add(t.id);
+          if (got[j] != null && (t.id === state.selectedId || t.type === 'me')) selected = true;
+        });
+        saveState();
+        if (selected) refreshSelected(); else render();
+      }
+    }
+    const left = [state.me, ...allTargets()].some((t) => t.alt == null && !altJobs.has(t.id));
+    clearTimeout(altTimer);
+    if (left && altTry < ALT_RETRY_MS.length) altTimer = setTimeout(fillAltitudes, ALT_RETRY_MS[altTry++]);
+  }
+
+  /** 還不知道海拔時要顯示的字 */
+  const altPending = (t) => (state.altFail.has(t.id) ? '海拔未知' : '海拔查詢中…');
 
   // ---- 本機儲存 ----------------------------------------------------------
   function saveState() {
@@ -117,6 +183,7 @@
         });
       }
       if (Array.isArray(d.markers)) state.markers = d.markers;
+      [state.me, ...state.stations, ...state.markers].forEach(adoptAlt);
       if (d.settings) Object.assign(state.settings, d.settings);
       // 輪廓：新版存在獨立的 key；舊版夾在主狀態裡（96 個方位、沒有遮擋斷點）
       let sl = null;
@@ -163,14 +230,109 @@
     return true;
   }
 
-  /** 新增項目後把游標放到名稱欄，直接就能改名（取代跳出來問名字） */
-  function focusEditorName() {
+  /**
+   * 新增後把編輯器帶到眼前。桌機順便把游標放進名稱欄；手機不要 —— 鍵盤會蓋住
+   * 剛新增的結果，而且 iOS 不會自己離開輸入框，會讓 App 一直以為你在打字。
+   */
+  function revealEditor() {
     setTimeout(() => {
-      const inp = document.querySelector('#editor input[data-f="name"], #editor input[data-mf="name"]');
-      if (!inp) return;
-      inp.focus();
-      if (inp.select) inp.select();
+      const el = document.getElementById('editor'), panel = el.closest('.panel');
+      // 只捲面板。scrollIntoView 會連外層一起捲，iOS 上整個畫面會被頂上去
+      if (panel) panel.scrollTop += el.getBoundingClientRect().top - panel.getBoundingClientRect().top - 8;
+      const inp = el.querySelector('input[data-f="name"], input[data-mf="name"]');
+      if (inp && !global.matchMedia('(pointer: coarse)').matches) { inp.focus(); inp.select(); }
     }, 60);
+  }
+
+  /** 編輯器裡的「高度＋離我多遠」說明；海拔不知道時講清楚並給重查 */
+  function editorInfo(t) {
+    const d = Geo.distance(state.me, t), b = Geo.bearing(state.me, t);
+    const where = d < Geo.SAME_PLACE_M ? '就在「我的位置」'
+      : `距我 ${Geo.fmtDistance(d)}　·　${Math.round(b)}° ${Geo.compass8(b)}`;
+    let alt;
+    if (Geo.altKnown(t)) {
+      const top = Math.round(Geo.targetTopAlt(t, state.settings.tgtAntenna));
+      alt = t.type === 'marker' ? `海拔 <b>${top} m</b>`
+        : `目前採用高度：<b>${top} m</b>（${Geo.usesTrueAlt(t) ? '真實高度優先' : `海拔 ${t.alt} + 天線 ${t.antenna || 0}`}）`;
+    } else if (state.altFail.has(t.id)) {
+      alt = '<span class="warn">⚠ 查不到海拔（沒有網路，或地形服務沒回應）。可以自己填，或</span>' +
+        '<button data-act="realt" class="mini2">重查海拔</button>';
+    } else alt = '⏳ 海拔查詢中…';
+    return `${alt}<br>${where}`;
+  }
+
+  /** 就地更新編輯器裡會變的部分；內容沒變就不動，免得按到一半的按鈕被換掉 */
+  function updateEditorInfo(el, t) {
+    const eff = el.querySelector('.ed-eff'), html = editorInfo(t);
+    if (eff && eff._html !== html) { eff.innerHTML = html; eff._html = html; }
+    const alt = el.querySelector('[data-f="alt"], [data-mf="alt"]');
+    if (alt) alt.placeholder = state.altFail.has(t.id) ? '查不到，可自己填' : '查詢中…';
+  }
+
+  /** 使用者改了編輯器的欄位：名稱等直接寫入，位置與海拔有連帶動作。共用於站臺與標註 */
+  function applyField(t, f, value) {
+    const raw = String(value).trim();
+    if (f === 'lat' || f === 'lng') {
+      // 只有「明確是一整對」時才兩欄一起設：含逗號，或同時有 N/S 與 E/W
+      const isPair = /,/.test(raw) || (/[ns]/i.test(raw) && /[ew]/i.test(raw));
+      const pair = isPair ? Parse.parseLatLng(raw) : null;
+      // 單一數值：有度分秒符號/字母才用 DMS，否則當純小數
+      const v = pair ? null : /[°'"nsewNSEW]/.test(raw) ? Parse.parseCoordComponent(raw) : parseFloat(raw);
+      if (pair) placeAt(t, pair.lat, pair.lng);
+      else if (v != null && isFinite(v) && Math.abs(v) <= (f === 'lat' ? 90 : 180)) {
+        placeAt(t, f === 'lat' ? v : t.lat, f === 'lng' ? v : t.lng);
+      }
+    } else if (f === 'alt') {
+      const v = parseFloat(raw);
+      if (isFinite(v)) { t.alt = v; t.altSrc = 'user'; state.altFail.delete(t.id); }
+      else { t.alt = null; delete t.altSrc; }          // 清空 = 請 App 重查
+    } else if (f === 'trueAlt') {
+      // 留空＝取消覆蓋，回到「海拔 + 天線」
+      if (raw === '') delete t.trueAlt;
+      else { const v = parseFloat(raw); if (isFinite(v)) t.trueAlt = v; }
+    } else if (f === 'antenna' || f === 'freqMHz') {
+      const v = parseFloat(raw);
+      if (isFinite(v)) t[f] = v; else if (f === 'antenna') t[f] = 0; else delete t[f];
+    } else {
+      t[f] = f === 'name' ? raw || t.name : value;     // 名稱不可清空，否則清單上只剩一塊空白
+    }
+    state.analysisById = {};        // 資料改變，重算
+    saveState();
+    refreshSelected();
+    fillAltitudes(true);
+  }
+
+  /** 貼座標把既有項目移到別處 */
+  function bindMove(t, inpId, btnId) {
+    const inp = document.getElementById(inpId);
+    const go = () => {
+      const ll = Parse.parseLatLng(inp.value);
+      if (!ll) { UI.alert('沒有移動', Parse.coordProblem(inp.value) || '請先在左邊的欄位貼上新座標。'); return; }
+      inp.value = '';
+      placeAt(t, ll.lat, ll.lng);
+      state.analysisById = {};
+      saveState();
+      if (mapView.focus) mapView.focus(t);
+      select(t.id);
+      fillAltitudes(true);
+      UI.toast(`已移動「${t.name}」`, 'ok');
+    };
+    onTap(btnId, go);
+    inp.onkeydown = (e) => { if (e.key === 'Enter') { inp.blur(); go(); } };
+  }
+
+  /**
+   * 綁面板上的按鈕：手機用 touchend 直接觸發（iOS 獨立模式的合成 click 不可靠）。
+   * 先離開輸入框 —— 收起鍵盤，也讓打到一半的欄位存檔，否則換一個項目編輯就遺失了。
+   */
+  function onTap(el, fn, when) {
+    if (typeof el === 'string') el = document.getElementById(el);
+    if (!el) return;
+    UI.bindTap(el, (e) => {
+      const a = document.activeElement;
+      if (a && a !== document.body && a.blur) a.blur();
+      fn(e);
+    }, when);
   }
 
   function renderEditor() {
@@ -190,11 +352,7 @@
           : (t[f] != null ? t[f] : '');
         if (String(inp.value) !== String(val)) inp.value = val;
       });
-      const eff = el.querySelector('.ed-eff');
-      if (eff) {
-        eff.innerHTML = `目前採用高度：<b>${Math.round(Geo.targetTopAlt(t, state.settings.tgtAntenna))} m</b>` +
-          `（${Geo.usesTrueAlt(t) ? '真實高度優先' : `海拔 ${t.alt || 0} + 天線 ${t.antenna || 0}`}）`;
-      }
+      updateEditorInfo(el, t);
       return;
     }
 
@@ -203,7 +361,7 @@
       `<div class="ed-title">✏️ 編輯站臺</div>` +
       `<div class="ed-grid">` +
       `<label>名稱<input data-f="name" type="text" value="${t.name.replace(/"/g, '&quot;')}"></label>` +
-      `<label>海拔(m)<input data-f="alt" type="number" value="${t.alt}"></label>` +
+      `<label>海拔(m)<input data-f="alt" type="number" value="${t.alt != null ? t.alt : ''}"></label>` +
       `<label>天線(m)<input data-f="antenna" type="number" value="${t.antenna || 0}"></label>` +
       `<label>頻率(MHz)<input data-f="freqMHz" type="number" step="0.001" value="${t.freqMHz || ''}"></label>` +
       `<label>緯度<input data-f="lat" type="number" step="0.0001" value="${t.lat.toFixed(5)}"></label>` +
@@ -212,8 +370,7 @@
       `<label class="ed-wide">目標真實高度(m)　<small>填了就以此為準（覆蓋 海拔+天線）；留空則用 海拔+天線</small>` +
       `<input data-f="trueAlt" type="number" step="1" placeholder="留空＝不使用" value="${t.trueAlt != null && t.trueAlt !== '' ? t.trueAlt : ''}"></label>` +
       `</div>` +
-      `<div class="ed-eff">目前採用高度：<b>${Math.round(Geo.targetTopAlt(t, state.settings.tgtAntenna))} m</b>` +
-      `（${Geo.usesTrueAlt(t) ? '真實高度優先' : `海拔 ${t.alt || 0} + 天線 ${t.antenna || 0}`}）</div>` +
+      `<div class="ed-eff"></div>` +
       `<div class="ed-move">` +
       `<input id="ed-movecoord" type="text" placeholder="貼座標把此站臺移過去（如 24.28,121.03）" />` +
       `<button id="ed-movebtn">移動</button></div>` +
@@ -222,75 +379,23 @@
       `<button id="ed-del" class="danger">刪除此站臺</button></div>` +
       `<div id="ed-vs-status" class="ed-vs-status"></div>`;
 
+    updateEditorInfo(el, t);
     el.querySelectorAll('input[data-f]').forEach((inp) => {
-      inp.onchange = () => {
-        const f = inp.dataset.f;
-        if (f === 'name') {
-          t.name = inp.value;
-        } else if (f === 'lat' || f === 'lng') {
-          const raw = inp.value.trim();
-          // 只有「明確是一整對」時才兩欄一起設：含逗號，或同時有 N/S 與 E/W
-          const isPair = /,/.test(raw) || (/[ns]/i.test(raw) && /[ew]/i.test(raw));
-          const pair = isPair ? Parse.parseLatLng(raw) : null;
-          if (pair) {
-            t.lat = pair.lat; t.lng = pair.lng;
-          } else {
-            // 單一數值：有度分秒符號/字母才用 DMS，否則當純小數
-            const v = /[°'"nsewNSEW]/.test(raw) ? Parse.parseCoordComponent(raw) : parseFloat(raw);
-            const limit = f === 'lat' ? 90 : 180;
-            if (v != null && isFinite(v) && Math.abs(v) <= limit) t[f] = v;
-          }
-        } else if (f === 'trueAlt') {
-          // 留空＝取消覆蓋，回到「海拔 + 天線」
-          const raw = inp.value.trim();
-          if (raw === '') delete t.trueAlt;
-          else { const v = parseFloat(raw); if (isFinite(v)) t.trueAlt = v; }
-        } else {
-          t[f] = parseFloat(inp.value);
-        }
-        state.analysisById = {};        // 資料改變，重算
-        saveState();
-        render();
-        if (t.type !== 'me') select(t.id);
-      };
+      inp.onchange = () => applyField(t, inp.dataset.f, inp.value);
     });
     const grpSel = document.getElementById('ed-group');
     if (grpSel) grpSel.onchange = async () => {
       if (!await applyGroupChange(t, grpSel)) return;
-      saveState(); render(); select(t.id);
+      saveState(); refreshSelected();
     };
-    // 貼座標把此站臺移過去
-    const moveBtn = document.getElementById('ed-movebtn');
-    const moveInp = document.getElementById('ed-movecoord');
-    const doMove = () => {
-      const ll = Parse.parseLatLng(moveInp.value);
-      if (!ll) { UI.toast('無法辨識座標，請確認格式（如 24.28,121.03 或 24°17′N 121°02′E）', 'warn'); return; }
-      t.lat = ll.lat; t.lng = ll.lng;
-      t.alt = 0;                         // 高度重抓
-      state.analysisById = {};
-      moveInp.value = '';
-      saveState();
-      render();
-      select(t.id);
-      if (mapView.focus) mapView.focus(t);
-      Elevation.elevationAt(t).then((e) => {
-        if (e != null) { t.alt = Math.round(e); saveState(); render(); if (state.selectedId === t.id) select(t.id); }
-      }).catch(() => {});
-    };
-    moveBtn.onclick = doMove;
-    moveInp.onkeydown = (e) => { if (e.key === 'Enter') doMove(); };
+    bindMove(t, 'ed-movecoord', 'ed-movebtn');
 
-    document.getElementById('ed-viewshed').onclick = () => computeViewshed(t);
-    document.getElementById('ed-del').onclick = async () => {
+    onTap('ed-viewshed', () => computeViewshed(t));
+    onTap('ed-del', async () => {
       if (!await UI.confirm('刪除站臺', `確定刪除「${t.name}」？此動作無法復原。`, '刪除', true)) return;
       state.stations = state.stations.filter((s) => s.id !== t.id);
-      delete state.analysisById[t.id];
-      state.selectedId = null;
-      saveState();
-      mapView.clearPath();
-      render();
-      UI.toast(`已刪除「${t.name}」`, 'ok');
-    };
+      afterDelete(t);
+    });
   }
 
   // ---- 自訂位置標註編輯器 ------------------------------------------------
@@ -306,6 +411,7 @@
         const val = (f === 'lat' || f === 'lng') ? Number(t[f]).toFixed(5) : (t[f] != null ? t[f] : '');
         if (String(inp.value) !== String(val)) inp.value = val;
       });
+      updateEditorInfo(el, t);
       // 目前選用的圖示也要跟著換高亮，否則按了圖示卻看不出哪個被選中
       el.querySelectorAll('.ed-ico').forEach((b) => {
         b.classList.toggle('on', b.dataset.ico === (t.icon || '📌'));
@@ -320,66 +426,43 @@
       `<label>圖示<input data-mf="icon" type="text" maxlength="4" value="${t.icon || '📌'}"></label>` +
       `<label>緯度<input data-mf="lat" type="number" step="0.0001" value="${t.lat.toFixed(5)}"></label>` +
       `<label>經度<input data-mf="lng" type="number" step="0.0001" value="${t.lng.toFixed(5)}"></label>` +
-      `<label class="ed-wide">群組<select id="ed-mgroup">${groupOptionsHtml(Groups.groupIdOf(t))}</select></label>` +
+      `<label>海拔(m)<input data-mf="alt" type="number" value="${t.alt != null ? t.alt : ''}"></label>` +
+      `<label>群組<select id="ed-mgroup">${groupOptionsHtml(Groups.groupIdOf(t))}</select></label>` +
       `<label class="ed-wide">備註<input data-mf="note" type="text" placeholder="例如：空曠、南向無遮蔽" value="${String(t.note || '').replace(/"/g, '&quot;')}"></label>` +
       `</div>` +
       `<div class="ed-icons">${MARKER_ICONS.map((i) =>
         `<button class="ed-ico${i === (t.icon || '📌') ? ' on' : ''}" data-ico="${i}">${i}</button>`).join('')}</div>` +
-      `<div class="ed-eff">海拔 ${Math.round(t.alt || 0)} m　·　距我 ${Geo.fmtDistance(Geo.distance(state.me, t))}</div>` +
+      `<div class="ed-eff"></div>` +
       `<div class="ed-move">` +
       `<input id="ed-mmovecoord" type="text" placeholder="貼座標把此標註移過去" />` +
       `<button id="ed-mmovebtn">移動</button></div>` +
       `<div class="ed-btns">` +
       `<button id="ed-mdel" class="danger">刪除此標註</button></div>`;
 
+    updateEditorInfo(el, t);
     el.querySelectorAll('[data-mf]').forEach((inp) => {
-      inp.onchange = () => {
-        const f = inp.dataset.mf;
-        if (f === 'lat' || f === 'lng') {
-          const raw = inp.value.trim();
-          const v = /[°'"nsewNSEW]/.test(raw) ? Parse.parseCoordComponent(raw) : parseFloat(raw);
-          const limit = f === 'lat' ? 90 : 180;
-          if (v != null && isFinite(v) && Math.abs(v) <= limit) t[f] = v;
-        } else {
-          t[f] = inp.value;
-        }
-        state.analysisById = {};
-        saveState(); render(); select(t.id);
-      };
+      inp.onchange = () => applyField(t, inp.dataset.mf, inp.value);
     });
-    el.querySelectorAll('.ed-ico').forEach((b) => {
-      b.onclick = () => { t.icon = b.dataset.ico; saveState(); render(); select(t.id); };
-    });
+    el.querySelectorAll('.ed-ico').forEach((b) => onTap(b, () => applyField(t, 'icon', b.dataset.ico)));
     const mg = document.getElementById('ed-mgroup');
     if (mg) mg.onchange = async () => {
       if (!await applyGroupChange(t, mg)) return;
-      saveState(); render(); select(t.id);
+      saveState(); refreshSelected();
     };
-    const mInp = document.getElementById('ed-mmovecoord');
-    const doMove = () => {
-      const ll = Parse.parseLatLng(mInp.value);
-      if (!ll) { UI.toast('無法辨識座標，請確認格式（如 24.28,121.03 或 24°17′N 121°02′E）', 'warn'); return; }
-      t.lat = ll.lat; t.lng = ll.lng; t.alt = 0;
-      state.analysisById = {};
-      mInp.value = '';
-      saveState(); render(); select(t.id);
-      if (mapView.focus) mapView.focus(t);
-      Elevation.elevationAt(t).then((e) => {
-        if (e != null) { t.alt = Math.round(e); saveState(); render(); }
-      }).catch(() => {});
-    };
-    document.getElementById('ed-mmovebtn').onclick = doMove;
-    mInp.onkeydown = (e) => { if (e.key === 'Enter') doMove(); };
-    document.getElementById('ed-mdel').onclick = async () => {
+    bindMove(t, 'ed-mmovecoord', 'ed-mmovebtn');
+    onTap('ed-mdel', async () => {
       if (!await UI.confirm('刪除標註', `確定刪除「${t.name}」？此動作無法復原。`, '刪除', true)) return;
       state.markers = state.markers.filter((m) => m.id !== t.id);
-      delete state.analysisById[t.id];
-      state.selectedId = null;
-      saveState();
-      mapView.clearPath();
-      render();
-      UI.toast(`已刪除「${t.name}」`, 'ok');
-    };
+      afterDelete(t);
+    });
+  }
+
+  function afterDelete(t) {
+    delete state.analysisById[t.id];
+    state.altFail.delete(t.id);
+    saveState();
+    select(null);                 // 連同方向線、對準提示、路徑分析一起清掉
+    UI.toast(`已刪除「${t.name}」`, 'ok');
   }
 
   // ---- 群組過濾器 --------------------------------------------------------
@@ -413,14 +496,8 @@
     if (i >= 0) h.splice(i, 1); else h.push(id);
     // 選取中的目標若被藏起來，一併取消選取，免得面板還停在看不見的東西上
     const sel = findEntity(state.selectedId);
-    if (sel && Groups.isHidden(sel, h)) {
-      state.selectedId = null;
-      mapView.clearPath();
-      const info = document.getElementById('los-status');
-      if (info) info.textContent = '選一個站臺開始…';
-    }
     saveState();
-    render();
+    if (sel && Groups.isHidden(sel, h)) select(null); else render();
   }
 
   // 依無線電視距畫各站臺涵蓋圈（假設對方天線高 RX_H 公尺）
@@ -428,7 +505,8 @@
   function updateCoverage() {
     if (!mapView.setCoverage) return;
     if (!state.settings.showCoverage) { mapView.setCoverage([]); return; }
-    const circles = state.stations.map((st) => ({
+    // 海拔還不知道的先不畫：用 0 算出來的圈小得離譜
+    const circles = state.stations.filter(Geo.altKnown).map((st) => ({
       lat: st.lat, lng: st.lng,
       radiusM: (Geo.radioHorizonKm(Geo.targetTopAlt(st, state.settings.tgtAntenna)) + Geo.radioHorizonKm(RX_H)) * 1000,
       color: st.id === state.selectedId ? '#2f6fff' : '#35d07f',
@@ -437,41 +515,59 @@
   }
 
   // ---- 選取目標並計算 ----------------------------------------------------
-  async function select(id) {
-    state.selectedId = id;
+  let selSeq = 0, fitFor = null;   // fitFor：還沒畫完、畫完要把地圖縮放到看得見整條路徑的目標 id
+
+  /** 資料有變（改欄位、海拔查到了、我移動了）：更新目前選取的目標，但不要把地圖拉走 */
+  function refreshSelected() {
+    if (state.selectedId) select(state.selectedId, { fit: false }); else render();
+  }
+
+  /** 對準用的仰角；任一方的海拔還不知道就回傳 null（算出來的會是錯的） */
+  function aimElev(target) {
+    if (!Geo.altKnown(target) || !Geo.altKnown(state.me)) return null;
+    // 顯示/對準用光學等效地球半徑，跟 AR 標籤與山稜線一致（分析仍用 4/3）
+    return Geo.elevationAngle((state.me.alt || 0) + (state.me.antenna || 0),
+      Geo.targetTopAlt(target, state.settings.tgtAntenna), Geo.distance(state.me, target),
+      state.settings.withCurvature, Elevation.K_OPTICAL);
+  }
+
+  /** @param opts.fit false = 不要調整地圖視野 */
+  async function select(id, opts = {}) {
+    const seq = ++selSeq;
     const target = findEntity(id);
+    const real = !!target && target.type !== 'me';
+    // 剛選取就遇到資料更新（海拔常比路徑先查到）：沿用還沒完成的那次「調整視野」
+    fitFor = opts.fit !== false || fitFor === id ? id : null;
+    state.selectedId = target ? id : null;
     // AR 視角轉向面對選定目標，並顯示「往哪個方位/仰角看」的對準提示
     const aimEl = document.getElementById('aim-hint');
-    if (target && target.type !== 'me' && arView) {
-      const brg = Geo.bearing(state.me, target);
-      const dist = Geo.distance(state.me, target);
-      const obsAlt = (state.me.alt || 0) + (state.me.antenna || 0);
-      const tgtTop = Geo.targetTopAlt(target, state.settings.tgtAntenna);
-      // 顯示/對準用光學等效地球半徑，跟 AR 標籤與山稜線一致（分析仍用 4/3）
-      const elev = Geo.elevationAngle(obsAlt, tgtTop, dist, state.settings.withCurvature, Elevation.K_OPTICAL);
-      const here = dist < Geo.SAME_PLACE_M;     // 就在腳下，沒有方向可對準
-      if (!here) arView.lookAt(brg, Math.max(0, elev));
-      if (aimEl) aimEl.innerHTML = here ? `📍 <b>${target.name}</b> 就在你的位置，沒有方向可以對準` :
-        `🎯 <b>${target.name}</b>：AR 中往 <b>方位 ${Math.round(brg)}° ${Geo.compass8(brg)}</b>、` +
-        `仰角 ${elev.toFixed(1)}° 看　·　距離 ${Geo.fmtDistance(dist)}`;
-    } else if (aimEl) {
-      aimEl.innerHTML = '';
+    const here = real && Geo.distance(state.me, target) < Geo.SAME_PLACE_M;   // 就在腳下，沒有方向可對準
+    let hint = '';
+    if (here) hint = `📍 <b>${target.name}</b> 就在「我的位置」，沒有方向可以對準`;
+    else if (real) {
+      const brg = Geo.bearing(state.me, target), elev = aimElev(target);
+      if (arView) arView.lookAt(brg, Math.max(0, elev || 0));
+      hint = `🎯 <b>${target.name}</b>：AR 中往 <b>方位 ${Math.round(brg)}° ${Geo.compass8(brg)}</b>、` +
+        (elev == null ? '仰角要等海拔查到才知道' : `仰角 ${elev.toFixed(1)}° 看`) +
+        `　·　距離 ${Geo.fmtDistance(Geo.distance(state.me, target))}`;
     }
-    if (mapView.setTargetLine) mapView.setTargetLine(target && target.type !== 'me' ? state.me : null, target);
+    if (aimEl) aimEl.innerHTML = hint;
+    if (mapView.setTargetLine) mapView.setTargetLine(real ? state.me : null, target);
     render();
-    if (!target || target.type === 'me') return;
 
     const info = document.getElementById('los-status');
-    // 目標與我幾乎重疊：距離趨近 0，路徑分析無意義（會算出 NaN），直接提示
-    if (Geo.distance(state.me, target) < Geo.SAME_PLACE_M) {
-      info.innerHTML = '<span class="warn">此目標幾乎就在我的位置上（距離趨近 0），無法做路徑分析。<br>' +
-        '請用「移動」把它移到別處，或選其他目標。</span>';
+    if (!real || here) {
       mapView.clearPath();
+      clearProfile();
+      if (!here) info.textContent = '選一個站臺開始…';
+      else info.innerHTML = `<span class="warn">「${target.name}」和「我的位置」是同一點，距離 0、沒有方向，無法分析路徑。<br>` +
+        '如果你人不在那裡，是「我的位置」還停在這：</span><br><button data-act="relocate" class="mini2">📍 GPS 重新定位</button>';
       return;
     }
     info.textContent = '⏳ 取得地形剖面中…';
     try {
-      const profile = await Elevation.buildProfile(state.me, target, 96);
+      const profile = await Elevation.buildProfile(state.me, target, 96, { maxRetry: 2 });   // 人在等，別重試太久
+      if (seq !== selSeq) return;          // 等資料時又選了別的，舊結果不要蓋上去
       const analysis = Elevation.analyzePath(profile, {
         obsAntenna: state.me.antenna || state.settings.obsAntenna,
         tgtAntenna: target.antenna || state.settings.tgtAntenna,
@@ -481,16 +577,20 @@
       });
       state.analysisById[id] = analysis;
       state._lastProfile = profile;
-      mapView.drawPath(state.me, target, profile, analysis);
+      mapView.drawPath(state.me, target, profile, analysis, fitFor === id);
+      fitFor = null;
       drawProfile(profile, analysis, target);
       arView.render(state);
       renderLosStatus(target, analysis);
     } catch (err) {
-      info.innerHTML = `<span class="warn">⚠️ 無法取得高程資料：${err.message}<br>` +
-        `（需連線至 open-meteo.com；離線時僅能顯示距離/方位）</span>`;
+      if (seq !== selSeq) return;
+      clearProfile();
+      info.innerHTML = `<span class="warn">⚠️ 無法取得地形資料：${err.message}<br>` +
+        `（需要網路；離線時只能顯示距離與方位）</span>`;
       // 仍畫出直線（無遮蔽判斷）
       const profile = Geo.samplePath(state.me, target, 64).map((p) => ({ ...p, dist: p.frac * Geo.distance(state.me, target), ground: null }));
-      mapView.drawPath(state.me, target, profile, { samples: profile.map(() => ({ clearance: 1 })) });
+      mapView.drawPath(state.me, target, profile, { samples: profile.map(() => ({ clearance: 1 })) }, fitFor === id);
+      fitFor = null;
     }
   }
 
@@ -688,10 +788,13 @@
       const ico = t.type === 'station' ? '📡' : t.type === 'marker' ? (t.icon || '📌') : '⛰️';
       const customCls = t.custom ? ' tgt-custom' : '';
       const customBadge = t.custom ? '<b class="b-custom">自訂</b>' : '';
-      const sub = t.type === 'marker'
-        ? `${Geo.fmtDistance(dist)} · ${Math.round(brg)}° ${Geo.compass8(brg)}${t.note ? ' · ' + t.note : ''}`
-        : `${Geo.fmtDistance(dist)} · ${Math.round(brg)}° ${Geo.compass8(brg)} · ` +
-          `${Math.round(Geo.targetTopAlt(t, state.settings.tgtAntenna))}m${Geo.usesTrueAlt(t) ? '✎' : ''}${marginTxt}`;
+      // 「0 m · 0° 北」看起來像壞掉，同一點就直接說；海拔不知道也不要寫成 0
+      const where = dist < Geo.SAME_PLACE_M ? '就在「我的位置」'
+        : `${Geo.fmtDistance(dist)} · ${Math.round(brg)}° ${Geo.compass8(brg)}`;
+      const sub = t.type === 'marker' ? where + (t.note ? ' · ' + t.note : '')
+        : `${where} · ` + (Geo.altKnown(t)
+          ? `${Math.round(Geo.targetTopAlt(t, state.settings.tgtAntenna))}m${Geo.usesTrueAlt(t) ? '✎' : ''}`
+          : altPending(t)) + marginTxt;
       return `<li class="tgt${sel}${customCls}" data-id="${t.id}">` +
         `<span class="t-ico">${ico}</span>` +
         `<span class="t-main"><b>${t.name}</b> ${badge}${star}${customBadge}` +
@@ -711,7 +814,17 @@
 
 
     document.getElementById('me-coord').textContent =
-      `${state.me.lat.toFixed(4)}, ${state.me.lng.toFixed(4)} · 海拔 ${state.me.alt}m · 天線 ${state.me.antenna}m`;
+      `${state.me.lat.toFixed(4)}, ${state.me.lng.toFixed(4)} · ` +
+      `${state.me.alt != null ? `海拔 ${state.me.alt}m` : altPending(state.me)} · 天線 ${state.me.antenna}m`;
+    // 自己加的地點跟我重疊：多半是「我的位置」被設成了那個地點，所有距離方位都會跟著錯
+    const twin = allTargets().find((t) => t.custom && Geo.distance(state.me, t) < Geo.SAME_PLACE_M);
+    document.getElementById('me-warn').textContent = twin
+      ? `⚠ 和「${twin.name}」是同一點。如果你人不在那裡，請按「GPS 定位」更新。` : '';
+  }
+
+  function clearProfile() {
+    const cv = document.getElementById('profile');
+    cv.getContext('2d').clearRect(0, 0, cv.width, cv.height);
   }
 
   // ---- 地形剖面圖 (canvas) ----------------------------------------------
@@ -775,7 +888,6 @@
     chk('opt-sky', !!state.settings.showSky);
     chk('opt-sat', !!state.settings.showSat);
     chk('opt-constel', !!state.settings.showConstellations);
-    set('opt-clickadds', state.settings.mapClickAdds || 'station');
     set('opt-decl', state.settings.declination != null ? state.settings.declination : -4.5);
     set('opt-hfov', state.settings.hfov || 70);
     set('opt-camfov', Math.round(state.settings.camFov || 68));
@@ -1110,20 +1222,15 @@
     };
     document.getElementById('btn-sat-add').onclick = satAdd;
     document.getElementById('opt-sat-norad').onkeydown = (e) => { if (e.key === 'Enter') satAdd(); };
-    document.getElementById('opt-clickadds').onchange = (e) => {
-      state.settings.mapClickAdds = e.target.value;
-      saveState();
-    };
     document.getElementById('opt-freq').onchange = (e) => {
       state.settings.freqMHz = parseFloat(e.target.value) || 145.7;
-      if (state.selectedId) select(state.selectedId);
+      reselect();
     };
     document.getElementById('opt-ant').onchange = (e) => {
       state.me.antenna = parseFloat(e.target.value) || 0;
-      renderPanel();
-      if (state.selectedId) select(state.selectedId);
+      reselect();
     };
-    const reselect = () => { saveState(); if (state.selectedId) select(state.selectedId); };
+    const reselect = () => { saveState(); refreshSelected(); };
     document.getElementById('opt-eirp').onchange = (e) => { state.settings.eirpDbm = parseFloat(e.target.value) || 0; reselect(); };
     document.getElementById('opt-rxg').onchange = (e) => { state.settings.rxGainDbi = parseFloat(e.target.value) || 0; reselect(); };
     document.getElementById('opt-sens').onchange = (e) => { state.settings.rxSensDbm = parseFloat(e.target.value) || 0; reselect(); };
@@ -1157,7 +1264,7 @@
             d.groups.forEach((g) => g && g.id && Groups.register(g.id, g.name, g.color));
           }
           if (d.mode === 'replace') {
-            if (d.me) Object.assign(state.me, d.me);
+            if (d.me) { delete state.me.altSrc; Object.assign(state.me, d.me); }
             state.stations = d.stations || [];
             state.markers = d.markers || [];
             if (d.settings) Object.assign(state.settings, d.settings);
@@ -1165,15 +1272,16 @@
             state.stations = state.stations.concat(d.stations || []); // CSV/GPX 追加
             if (nMk) state.markers = state.markers.concat(d.markers);
           }
+          [state.me, ...state.stations, ...state.markers].forEach(adoptAlt);
           state.analysisById = {};
-          state.selectedId = null;
+          state.altFail.clear();
           state.skyline = null;
           saveSkyline();
           learnGroups();
           saveState();
           syncControls();
-          mapView.clearPath();
-          render();
+          select(null);
+          fillAltitudes(true);      // 檔案裡沒寫海拔的，自動補查
           if (mapView.focus) mapView.focus(state.me);
           UI.toast(`已匯入 ${(d.stations || []).length} 個站臺` +
             (nMk ? `、${nMk} 個標註` : '') +
@@ -1192,12 +1300,12 @@
       state.peaks = S.peaks.map((p) => ({ ...p }));
       state.markers = (S.markers || []).map((m) => ({ ...m }));
       state.analysisById = {};
-      state.selectedId = null;
+      state.altFail.clear();
       state.skyline = null;
       state.settings.hiddenGroups = [];
       syncControls();
-      mapView.clearPath();
-      render();
+      select(null);
+      fillAltitudes(true);
     };
 
     document.getElementById('btn-analyze-all').onclick = () => analyzeAll();
@@ -1209,42 +1317,38 @@
       if (li && li.dataset.id) select(li.dataset.id);
     }, (e) => !!tgtOf(e));
 
-    // 萬用座標：貼上任何格式套用到我的位置（立即反應，高程在背景補上）
-    const applyPaste = () => {
-      const inp = document.getElementById('paste-coord');
-      const ll = Parse.parseLatLng(inp.value);
-      if (!ll) { UI.toast('無法辨識座標格式，請再確認', 'warn'); return; }
-      inp.value = '';                       // 先清空，立刻給回饋
+    // 我的位置：GPS，或明確指定座標（跟「新增」分開，以前共用一個輸入框，
+    // 按鍵盤的「換行」就會把我的位置搬走，再新增就變成距離 0）
+    onTap('btn-locate', locateMe);
+    onTap('btn-mecoord', async () => {
+      const v = await UI.ask('設定我的位置', '', '例如 22.755, 121.145', {
+        body: '貼上你所在地點的座標。之後所有距離、方位、仰角都從這裡算起。',
+        okLabel: '設為我的位置',
+        check: (x) => (Parse.parseLatLng(x) ? '' : Parse.coordProblem(x) || '請先貼上座標'),
+      });
+      const ll = v && Parse.parseLatLng(v);
+      if (!ll) return;
       setMyLocation(ll.lat, ll.lng);
-    };
-    document.getElementById('btn-paste').onclick = applyPaste;
-    document.getElementById('paste-coord').onkeydown = (e) => { if (e.key === 'Enter') applyPaste(); };
+      UI.toast('已更新我的位置', 'ok');
+    });
+    onTap('los-status', locateMe, (e) => !!e.target.closest('[data-act="relocate"]'));
+    onTap('editor', () => fillAltitudes(true), (e) => !!e.target.closest('[data-act="realt"]'));
 
-    // 用座標新增一個標點/站臺（不動我的位置）
-    document.getElementById('btn-addstation').onclick = () => {
-      const inp = document.getElementById('paste-coord');
-      const ll = Parse.parseLatLng(inp.value);
-      if (!ll) { UI.toast('請先在上面貼上座標（任何格式），再按「新增站臺」', 'warn'); return; }
-      inp.value = '';
-      addStation(ll.lat, ll.lng);
-    };
-
-    // 用座標新增一個自訂標註（純標記，不是通聯對象）
-    document.getElementById('btn-addmarker').onclick = () => {
-      const inp = document.getElementById('paste-coord');
-      const ll = Parse.parseLatLng(inp.value);
-      if (!ll) { UI.toast('請先在上面貼上座標（任何格式），再按「新增標註」', 'warn'); return; }
-      inp.value = '';
-      addMarker(ll.lat, ll.lng);
-    };
-
-    document.getElementById('btn-locate').onclick = () => {
-      if (!navigator.geolocation) return UI.toast('此裝置不支援定位', 'warn');
-      navigator.geolocation.getCurrentPosition(
-        (pos) => setMyLocation(pos.coords.latitude, pos.coords.longitude),
-        () => UI.toast('定位失敗。請確認已允許此網站取得位置（iOS：設定 → 隱私權 → 定位服務 → Safari）', 'warn', 5000)
-      );
-    };
+    // 新增：先看到位置、海拔、距離，確認沒貼錯再加
+    const addInp = document.getElementById('paste-coord');
+    addInp.oninput = previewAdd;
+    // 換行只收鍵盤，不動任何資料；要加成站臺還是標註由下面的按鈕決定
+    addInp.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); addInp.blur(); } };
+    onTap('btn-addstation', () => addFromInput('station'));
+    onTap('btn-addmarker', () => addFromInput('marker'));
+    onTap('btn-pickmap', pickOnMap);
+    onTap('btn-fillgps', async () => {
+      const p = await locate('btn-fillgps');
+      if (!p) return;
+      addInp.value = `${p.lat.toFixed(6)}, ${p.lng.toFixed(6)}`;
+      previewAdd();
+    });
+    previewAdd();
 
     syncControls();
 
@@ -1256,7 +1360,10 @@
         b.classList.add('on');
         document.getElementById(b.dataset.view).classList.add('on');
         if (b.dataset.view === 'view-map') setTimeout(() => mapView.onShown(state.me), 60);
-        else if (b.dataset.view === 'view-ar' && arView) setTimeout(() => arView.repaint(), 60);
+        else {
+          mapView.hidePick(); mapView.setPickHint(false);      // 離開地圖＝不選了；留著會一直被當成「使用中」
+          if (arView) setTimeout(() => arView.repaint(), 60);
+        }
       };
     });
   }
@@ -1284,46 +1391,132 @@
     setSkyHint(`👉 ${pick.name}：往 方位 ${Math.round(pick.az)}° ${Geo.compass8(pick.az)}、仰角 ${Math.round(pick.alt)}° 看（共 ${up.length} 個天體在地平線上）`);
   }
 
-  /**
-   * 新增站臺。不再跳出對話框問名字 —— 直接用預設名建立、選取並把游標
-   * 放到編輯器的名稱欄，少一次打斷（iOS 獨立模式下 prompt 還可能無效）。
-   */
-  function addStation(lat, lng) {
-    const st = {
-      id: `st-${Date.now()}`, type: 'station', name: `站臺 ${state.stations.length + 1}`,
-      lat, lng, alt: 0, antenna: 6, freqMHz: state.settings.freqMHz, custom: true,
-    };
-    state.stations.push(st);
-    saveState();
-    render();
-    select(st.id);
-    if (mapView.focus) mapView.focus(st);
-    focusEditorName();
-    UI.toast(`已新增「${st.name}」，可直接改名`, 'ok');
-    Elevation.elevationAt(st).then((e) => {
-      if (e != null) { st.alt = Math.round(e); saveState(); render(); if (state.selectedId === st.id) select(st.id); }
-    }).catch(() => {});
-    return st;
+  // ---- 新增站臺／標註 ----------------------------------------------------
+  /** 接著目前最大的編號往下取；用總數會跳號（第一個就叫「站臺 12」），刪除後還會重複 */
+  function nextName(prefix, list) {
+    const re = new RegExp(`^${prefix} (\\d+)$`);
+    return `${prefix} ${1 + list.reduce((n, x) => Math.max(n, +(re.exec(x.name) || [0, 0])[1]), 0)}`;
   }
 
-  /** 新增一個自訂位置標註；高程在背景補上 */
-  function addMarker(lat, lng, presetName) {
-    const mk = {
-      id: `mk-${Date.now()}`, type: 'marker', group: 'mark', icon: '📌',
-      name: presetName || `標註 ${state.markers.length + 1}`,
-      lat, lng, alt: 0, note: '', custom: true,
-    };
-    state.markers.push(mk);
+  /**
+   * 新增站臺或標註。不跳對話框問名字，用預設名建立後在編輯器裡改。
+   * @param opts.fit false = 在地圖上點的，別把剛剛看好的畫面拉走
+   */
+  function addPlace(kind, lat, lng, opts = {}) {
+    const isStation = kind !== 'marker';
+    const list = isStation ? state.stations : state.markers;
+    const t = isStation
+      ? { id: `st-${Date.now()}`, type: 'station', name: nextName('站臺', list), lat, lng, alt: null,
+        antenna: 6, freqMHz: state.settings.freqMHz, custom: true }
+      : { id: `mk-${Date.now()}`, type: 'marker', group: 'mark', icon: '📌', name: nextName('標註', list),
+        lat, lng, alt: null, note: '', custom: true };
+    list.push(t);
+    mapView.hidePick();           // 從面板新增時，地圖上可能還開著另一個地點的卡片
+    // 它的群組若正被隱藏，加了也看不到，等於沒反應
+    const h = state.settings.hiddenGroups || [], g = global.Groups ? Groups.groupIdOf(t) : null;
+    if (h.indexOf(g) >= 0) state.settings.hiddenGroups = h.filter((x) => x !== g);
     saveState();
-    render();
-    select(mk.id);
-    if (mapView.focus) mapView.focus(mk);
-    focusEditorName();
-    UI.toast(`已新增「${mk.name}」，可直接改名`, 'ok');
-    Elevation.elevationAt(mk).then((e) => {
-      if (e != null) { mk.alt = Math.round(e); saveState(); render(); }
-    }).catch(() => {});
-    return mk;
+    if (opts.fit !== false && mapView.focus) mapView.focus(t);
+    select(t.id, opts);
+    fillAltitudes(true);
+    revealEditor();
+    const d = Geo.distance(state.me, t);
+    UI.toast(`已新增「${t.name}」，` + (d < Geo.SAME_PLACE_M ? '就在「我的位置」' : `距我 ${Geo.fmtDistance(d)}`), 'ok');
+    return t;
+  }
+
+  /** 一個座標的白話說明，新增前先給使用者確認。alt：undefined=查詢中、null=查不到 */
+  function placeInfo(p, alt) {
+    const d = Geo.distance(state.me, p), b = Geo.bearing(state.me, p), here = d < Geo.SAME_PLACE_M;
+    const near = allTargets().find((t) => Geo.distance(t, p) < Geo.SAME_PLACE_M);
+    const altTxt = alt === undefined ? '海拔查詢中…' : alt === null ? '海拔查不到（加入後會再查）' : `海拔 ${alt} m`;
+    const warn = here ? '這裡就是「我的位置」，加進去距離會是 0、沒有方向可對準'
+      : d > 1000e3 ? '離你非常遠，請確認座標有沒有貼錯'
+      : near && near.type !== 'peak' ? `這裡已經有「${near.name}」` : '';
+    return `<b>${p.lat.toFixed(5)}, ${p.lng.toFixed(5)}</b><br>${altTxt}` +
+      (here ? '' : `　·　距我 ${Geo.fmtDistance(d)}　·　${Math.round(b)}° ${Geo.compass8(b)}`) +
+      (warn ? `<br><span class="warn">⚠ ${UI.esc(warn)}</span>`
+        : near ? `<br>就在「${UI.esc(near.name)}」` : '');
+  }
+
+  let pvSeq = 0, pvTimer = null;
+  function previewAdd() {
+    const el = document.getElementById('add-preview'), raw = document.getElementById('paste-coord').value;
+    const seq = ++pvSeq, ll = Parse.parseLatLng(raw);
+    clearTimeout(pvTimer);
+    if (ll) {
+      el.innerHTML = placeInfo(ll);
+      pvTimer = setTimeout(async () => {
+        const [alt] = await lookupAlts([ll]);
+        if (seq === pvSeq) el.innerHTML = placeInfo(ll, alt);
+      }, 250);
+      return;
+    }
+    el.textContent = raw.trim() ? '…' : '貼上後，這裡會先顯示海拔和距離給你確認';
+    // 還在打字時別急著說看不懂
+    if (raw.trim()) pvTimer = setTimeout(() => { el.innerHTML = `<span class="warn">✗ ${UI.esc(Parse.coordProblem(raw))}</span>`; }, 700);
+  }
+
+  async function addFromInput(kind) {
+    const inp = document.getElementById('paste-coord'), raw = inp.value.trim();
+    const ll = Parse.parseLatLng(raw);
+    if (ll) {
+      inp.value = '';
+      previewAdd();
+      addPlace(kind, ll.lat, ll.lng);
+      return;
+    }
+    if (raw) { UI.alert('還沒新增', Parse.coordProblem(raw)); return; }
+    // 還沒選地點：直接問，不要只閃一句提示
+    const how = await UI.modal({
+      title: `要把${kind === 'marker' ? '標註' : '站臺'}加在哪裡？`,
+      body: '也可以先在輸入框貼上座標，再按一次。', stack: true, cancelValue: null,
+      buttons: [{ label: '🗺️ 在地圖上點選', value: 'map', kind: 'primary' },
+        { label: '📍 我現在的位置（GPS）', value: 'gps' }, { label: '取消', value: null }],
+    });
+    if (how === 'map') pickOnMap();
+    if (how === 'gps') { const p = await locate('btn-fillgps'); if (p) addPlace(kind, p.lat, p.lng); }
+  }
+
+  function pickOnMap() {
+    const tab = document.querySelector('.tab[data-view="view-map"]');
+    if (tab && !tab.classList.contains('on')) tab.click();
+    mapView.setPickHint(true);
+  }
+
+  // ---- 定位 --------------------------------------------------------------
+  /** 取得 GPS 位置；失敗會說明原因並回傳 null。btnId：等待時要顯示「定位中」的按鈕 */
+  function locate(btnId) {
+    const btn = document.getElementById(btnId);
+    if (btn.disabled) return Promise.resolve(null);
+    if (!navigator.geolocation) { UI.alert('無法定位', '這個瀏覽器不支援定位，請改用貼上座標。'); return Promise.resolve(null); }
+    const label = btn.textContent;
+    btn.disabled = true; btn.textContent = '定位中…';
+    return new Promise((resolve) => {
+      let over = false;
+      const done = (v) => { over = true; clearTimeout(guard); btn.disabled = false; btn.textContent = label; resolve(v); };
+      const fail = (err) => {
+        if (over) return;
+        done(null);
+        UI.alert('定位失敗', err && err.code === 1
+          ? '沒有位置權限。iPhone 請到「設定 → 隱私權與安全性 → 定位服務」，把「Safari 網站」（若有列出「塔臺對準儀」也一樣）設為「使用 App 期間」並開啟「精確位置」，再回來按一次。'
+          : '等不到定位訊號。請到戶外或窗邊再試一次，或改用貼上座標。');
+      };
+      // 有些情況（例如權限視窗被關掉）成功和失敗都不會回報，按鈕不可以一直卡在「定位中」
+      const guard = setTimeout(fail, 40000);
+      navigator.geolocation.getCurrentPosition(
+        (p) => { if (!over) done({ lat: p.coords.latitude, lng: p.coords.longitude, acc: p.coords.accuracy }); },
+        fail, { enableHighAccuracy: true, timeout: 15000, maximumAge: 5000 });
+    });
+  }
+
+  async function locateMe() {
+    const p = await locate('btn-locate');
+    if (!p) return;
+    setMyLocation(p.lat, p.lng);
+    if (p.acc > 200) {
+      UI.alert('已定位，但很粗略', `誤差約 ±${Geo.fmtDistance(p.acc)}，方位會跟著偏。請確認「精確位置」有開，或到戶外再按一次。`);
+    } else UI.toast(`已定位，誤差約 ±${Math.round(p.acc)} m`, 'ok');
   }
 
   // ---- 地圖回呼 ----------------------------------------------------------
@@ -1356,24 +1549,14 @@
       const el = document.getElementById('opt-camfov');
       if (el) el.value = Math.round(state.settings.camFov);
     },
-    onMove: (id, lat, lng) => {
-      const ent = findEntity(id);
-      if (!ent) return;
-      ent.lat = lat; ent.lng = lng;
-      state.analysisById = {}; // 位置變了，重算
-      saveState();
-      render();                 // 立刻反應
-      if (state.selectedId) select(state.selectedId);
-      // 高程在背景補上
-      Elevation.elevationAt(ent).then((e) => {
-        if (e != null) { ent.alt = Math.round(e); saveState(); renderPanel(); if (state.selectedId) select(state.selectedId); }
-      }).catch(() => {});
+    // 點地圖空白處：先放暫時標記、看清楚再決定，誤觸不會多出一個站臺
+    onMapTap: async (lat, lng) => {
+      const p = { lat, lng };
+      mapView.showPick(p, placeInfo(p));
+      const [alt] = await lookupAlts([p]);
+      mapView.setPickInfo(p, placeInfo(p, alt));      // 期間點了別處或關掉就不理
     },
-    onAddStation: (lat, lng) => {
-      // 點地圖要新增什麼，由面板的「地圖點擊新增」決定
-      if (state.settings.mapClickAdds === 'marker') { addMarker(lat, lng); return; }
-      addStation(lat, lng);
-    },
+    onPickAdd: (kind, lat, lng) => addPlace(kind, lat, lng, { fit: false }),
   };
 
   function init() {
@@ -1390,6 +1573,7 @@
     } catch (err) {
       mapView = { render() {}, drawPath() {}, clearPath() {}, setCoverage() {}, setViewshed() {}, setSatellite() {},
         setSatellites() {}, setHeading() {}, setFollow() {}, setTargetLine() {}, follow: false,
+        showPick() {}, hidePick() {}, setPickInfo() {}, setPickHint() {}, picking: false,
         focus() {}, onShown() {}, map: { invalidateSize() {} } };
       const el = document.getElementById('map');
       if (el) el.innerHTML = `<div class="map-fallback">⚠️ 地圖元件未載入（${err.message}）<br>AR 視角與路徑分析仍可使用。</div>`;
@@ -1399,6 +1583,14 @@
     if (state.settings.hfov && state.settings.hfov !== 70) arView.setBaseFov(state.settings.hfov);
     bindControls();
     render();
+    // 舊版留下的「海拔 0」與還沒查到的，開啟時補查；連線恢復、回到 App 時再試
+    fillAltitudes(true);
+    const retry = () => {
+      fillAltitudes(true);
+      if (state.selectedId && !state.analysisById[state.selectedId]) refreshSelected();   // 上次沒網路、分析失敗的
+    };
+    global.addEventListener('online', retry);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) retry(); });
     // 沿用上次存下來的輪廓時要講清楚，免得以為是這次算的
     if (state.skyline) {
       const el = document.getElementById('skyline-status');
@@ -1417,6 +1609,7 @@
     if (global.Updater) {
       Updater.init({
         busy: () => arView.usingSensor || arView.camOn || !!document.querySelector('.ui-modal') ||
+          mapView.picking || !!document.getElementById('paste-coord').value ||      // 新增到一半
           /^(INPUT|TEXTAREA|SELECT)$/.test((document.activeElement || {}).tagName || ''),
       });
     }

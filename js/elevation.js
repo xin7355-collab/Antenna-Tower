@@ -260,7 +260,7 @@
         await sleep(wait);
         continue;
       }
-      if (netErr) throw netErr;
+      if (netErr) throw new Error('連不上地形服務（沒有網路，或服務沒回應）');   // 瀏覽器給的是英文的 Load failed
       throw new Error(status === 429
         ? '高程服務請求過於頻繁（429），重試多次仍被限流；請等一分鐘再試'
         : `Elevation API ${status}`);
@@ -341,10 +341,10 @@
    * 建立地形剖面：沿 a→b 取樣 n 段，回傳
    *   [{ lat, lng, dist(m from a), ground(m) }]
    */
-  async function buildProfile(a, b, samples = 96) {
+  async function buildProfile(a, b, samples = 96, opts = {}) {
     const pts = Geo.samplePath(a, b, samples);
     const total = Geo.distance(a, b);
-    const grounds = await fetchElevations(pts);
+    const grounds = await fetchElevations(pts, opts);
     return pts.map((p, i) => ({
       lat: p.lat,
       lng: p.lng,

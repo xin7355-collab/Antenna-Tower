@@ -2,7 +2,7 @@
  * map.js — 地圖視角 (Leaflet)
  * ------------------------------------------------------------------
  * 顯示我的位置、無線電站臺、參考山峰；
- * 支援拖曳我的位置、點選目標、點地圖新增站臺，
+ * 支援點選目標、點地圖看該處資訊並新增站臺／標註，
  * 並把「我 → 目標」的路徑畫出來，被地形擋住的路段染成紅色。
  *
  * 方向跟隨（像 Google 地圖）：用羅盤方位把整張地圖旋轉成「手機朝向朝上」。
@@ -89,9 +89,14 @@
       this._buildOverlay();
       this._patchClickForRotation();
 
+      // 連點兩下是放大地圖，不是要新增：等一下確認沒有第二下再處理
+      let tapTimer = null;
       this.map.on('click', (e) => {
-        if (this.h.onAddStation) this.h.onAddStation(e.latlng.lat, e.latlng.lng);
+        const p = e.latlng.wrap();
+        clearTimeout(tapTimer);
+        tapTimer = setTimeout(() => { if (this.h.onMapTap) this.h.onMapTap(p.lat, p.lng); }, 260);
       });
+      this.map.on('dblclick', () => clearTimeout(tapTimer));
       window.addEventListener('resize', () => { if (this.follow) this._layoutRotated(); });
     }
 
@@ -116,6 +121,18 @@
       hint.className = 'map-follow-hint';
       hint.textContent = '方向跟隨中・拖動地圖可離開';
       this.$view.appendChild(hint);
+      const pickHint = document.createElement('div');
+      pickHint.className = 'map-pick-hint';
+      pickHint.textContent = '👆 點一下地圖上的位置';
+      this.$view.appendChild(pickHint);
+      const pick = document.createElement('div');
+      pick.className = 'map-pick';
+      pick.innerHTML = `<button class="mp-x" title="關閉">✕</button><div class="mp-info"></div>` +
+        `<div class="mp-btns"><button data-k="station">📡 新增站臺</button>` +
+        `<button data-k="marker">📌 新增標註</button></div>`;
+      this.$view.appendChild(pick);
+      this.$pick = pick;
+      this.$pickInfo = pick.querySelector('.mp-info');
 
       this.$compass = ov.querySelector('.map-compass');
       this.$needle = ov.querySelector('.needle');
@@ -124,6 +141,13 @@
       tap(ov.querySelector('.map-me'), () => { if (this._me) this.map.setView([this._me.lat, this._me.lng], Math.max(this.map.getZoom(), 13)); });
       tap(ov.querySelector('.map-zin'), () => this.map.zoomIn());
       tap(ov.querySelector('.map-zout'), () => this.map.zoomOut());
+      tap(pick.querySelector('.mp-x'), () => this.hidePick());
+      pick.querySelectorAll('[data-k]').forEach((b) => tap(b, () => {
+        const p = this._pick;
+        if (!p) return;
+        this.hidePick();
+        if (this.h.onPickAdd) this.h.onPickAdd(b.dataset.k, p.lat, p.lng);
+      }));
 
       // 方向跟隨時單指拖動 = 想自己看別處 → 離開跟隨、回到北朝上
       let sx = 0, sy = 0, tracking = false;
@@ -238,6 +262,44 @@
       }
     }
 
+    // ---- 點地圖 → 暫時標記＋資訊卡，按了按鈕才真的新增 ----------------------
+    get picking() { return !!this._pick || this.$view.classList.contains('map-picking'); }
+
+    /** 提示「點一下地圖上的位置」（從面板的「在地圖上點選」過來時） */
+    setPickHint(on) { this.$view.classList.toggle('map-picking', !!on); }
+
+    showPick(p, html) {
+      const L = this.L, ll = [p.lat, p.lng];
+      this.setPickHint(false);
+      this._pick = p;
+      if (this._pickMk) this._pickMk.setLatLng(ll);
+      else {
+        this._pickMk = L.marker(ll, {
+          interactive: false, zIndexOffset: 2000,
+          icon: L.divIcon({ className: 'mk-wrap', html: '<i class="mk-pick"></i>', iconSize: null, iconAnchor: [0, 0] }),
+        }).addTo(this.map);
+      }
+      this.$pickInfo.innerHTML = html;
+      this.$pick.classList.add('on');
+      // 別讓卡片蓋住剛點的位置：一般把地圖往上移；方向跟隨時地圖固定以我為中心，改把卡片放上面
+      this.$pick.classList.remove('up');
+      const dot = this._pickMk.getElement().getBoundingClientRect().top - this.$view.getBoundingClientRect().top;
+      const top = this.$pick.offsetTop;
+      if (dot > top - 24) {
+        if (this.follow) this.$pick.classList.add('up');
+        else this.map.panBy([0, dot - Math.max(18, top - 40)]);
+      }
+    }
+
+    /** 更新資訊卡（海拔查到了）；使用者已點別處或關掉就忽略 */
+    setPickInfo(p, html) { if (this._pick === p) this.$pickInfo.innerHTML = html; }
+
+    hidePick() {
+      this._pick = null;
+      this.$pick.classList.remove('on');
+      if (this._pickMk) { this.map.removeLayer(this._pickMk); this._pickMk = null; }
+    }
+
     /** 選取目標時立刻畫一條「我 → 目標」的方向虛線（地形剖面算好前就有方向感） */
     setTargetLine(me, target) {
       if (this.targetLine) { this.map.removeLayer(this.targetLine); this.targetLine = null; }
@@ -301,8 +363,9 @@
 
     /**
      * 畫出「我 → 目標」路徑；analysis 為 Elevation.analyzePath() 結果。
+     * fit=false 時不動視野（只是資料更新，或使用者剛在地圖上點選）。
      */
-    drawPath(me, target, profile, analysis) {
+    drawPath(me, target, profile, analysis, fit = true) {
       this.clearPath();
       const L = this.L;
       const latlngs = profile.map((p) => [p.lat, p.lng]);
@@ -324,7 +387,7 @@
       if (run.length) layers.push(L.polyline(run, { color: '#e23b3b', weight: 6, opacity: 0.95 }));
 
       this.pathLayer = L.layerGroup(layers).addTo(this.map);
-      this._fitOrDefer(L.latLngBounds(latlngs).pad(0.3));
+      if (fit) this._fitOrDefer(L.latLngBounds(latlngs).pad(0.3));
     }
 
     /** 地圖還沒有實際尺寸時（分頁隱藏中）先記下來，顯示後再套用。 */

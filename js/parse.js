@@ -9,6 +9,12 @@
 (function (global) {
   'use strict';
 
+  /** 讀數字；空白或不是數字回傳 null（代表「不知道」） */
+  function numOrNull(v) {
+    const n = parseFloat(v);
+    return isFinite(n) ? n : null;
+  }
+
   function stationId(prefix, i, lat) {
     return `${prefix}-${i}-${Math.round(lat * 1e4)}`;
   }
@@ -46,7 +52,7 @@
       if (!isFinite(lat) || !isFinite(lng)) continue;
       const group = cell(c, iGroup);
       const note = cell(c, iNote);
-      const alt = iAlt >= 0 ? (parseFloat(c[iAlt]) || 0) : 0;
+      const alt = numOrNull(cell(c, iAlt));   // 沒填就是不知道，不要當成 0
 
       if (isMarkerRow(cell(c, iType))) {
         markers.push({
@@ -95,7 +101,7 @@
         type: 'station',
         name: nameM ? nameM[1].trim() : `航點${i}`,
         lat, lng,
-        alt: eleM ? Math.round(parseFloat(eleM[1]) || 0) : 0,
+        alt: eleM && numOrNull(eleM[1]) != null ? Math.round(numOrNull(eleM[1])) : null,
         antenna: 6,
       });
     };
@@ -110,8 +116,8 @@
   }
 
   // ---- 萬用座標解析 ----------------------------------------------------
-  // 支援：十進位、度分秒(DMS)、度分(DDM)、N/S/E/W、°′″ 各種符號、
-  //       逗號或空白分隔、貼上整串（含 Google Maps 格式）。
+  // 支援：十進位、度分秒(DMS)、度分(DDM)、N/S/E/W、北緯/東經、°′″ 與度分秒、
+  //       全形字、逗號或空白分隔、經緯度順序顛倒、Google/Apple/OSM 地圖網址。
 
   // 解析單一座標分量（可含半球字母），回傳十進位度數或 null
   function parseCoordComponent(str) {
@@ -131,43 +137,173 @@
     return sign * (d + m / 60 + sec / 3600);
   }
 
-  // 解析一對座標，回傳 {lat, lng} 或 null
-  function parseLatLng(str) {
-    if (str == null) return null;
-    const norm = String(str).trim()
-      .replace(/[°˚º]/g, ' ').replace(/[’'′`]/g, ' ').replace(/[”"″]/g, ' ');
-    if (!norm) return null;
+  // 網址裡的座標：只認得明確的寫法，絕不從一串英數字裡撿數字
+  const N = '(-?\\d+(?:\\.\\d+)?)';
+  const URL_PATTERNS = [
+    new RegExp('!3d' + N + '!4d' + N),                                   // Google 地點（圖釘本身）
+    new RegExp('[?&#](?:q|query|ll|sll|center|daddr|destination|coordinate|loc)=(?:loc:)?\\s*' + N + '\\s*,[\\s+]*' + N, 'i'),
+    new RegExp('/(?:place|search|dir)/' + N + ',[\\s+]*' + N),
+    new RegExp('@' + N + ',' + N),                                       // Google 畫面中心
+    new RegExp('^\\s*geo:' + N + ',' + N, 'i'),
+    new RegExp('[?&]mlat=' + N + '&mlon=' + N),                          // OpenStreetMap
+    new RegExp('#map=\\d+(?:\\.\\d+)?/' + N + '/' + N),
+  ];
+  const URL_RE = /[a-z][a-z0-9+.-]*:\/\/\S+|(?:maps\.app\.)?goo\.gl\/\S+/gi;
 
-    // 有半球字母：先判斷是「數字在前」(23.47N) 還是「字母在前」(N23.47)
-    if (/[NSEW]/i.test(norm)) {
-      const letters = [];
-      norm.replace(/[NSEW]/gi, (ch, i) => { letters.push({ l: ch.toUpperCase(), i }); return ch; });
-      const allBefore = letters.every((o) => /\d\s*$/.test(norm.slice(0, o.i)));
-      const allAfter = letters.every((o) => /^\s*-?\d/.test(norm.slice(o.i + 1)));
-      const side = allBefore ? 'before' : (allAfter ? 'after' : null);
-      const numRe = /(-?\d[\d.]*(?:\s+\d[\d.]*){0,2})/;
-      const grab = (set) => {
-        const o = letters.find((x) => set.includes(x.l));
-        if (!o || !side) return null;
-        let m;
-        if (side === 'before') m = norm.slice(0, o.i).match(new RegExp(numRe.source + '\\s*$'));
-        else m = norm.slice(o.i + 1).match(new RegExp('^\\s*' + numRe.source));
-        if (!m) return null;
-        const p = m[1].trim().split(/\s+/).map(parseFloat);
-        let v = (Math.abs(p[0]) || 0) + (p[1] || 0) / 60 + (p[2] || 0) / 3600;
-        if (o.l === 'S' || o.l === 'W' || p[0] < 0) v = -Math.abs(v);
-        return v;
-      };
-      const lat = grab(['N', 'S']), lng = grab(['E', 'W']);
-      if (lat != null && lng != null) return clampLL(lat, lng);
-    }
-
-    // 純十進位一對（逗號或空白分隔）
-    const nums = norm.match(/-?\d+(?:\.\d+)?/g);
-    if (nums && nums.length >= 2) {
-      return clampLL(parseFloat(nums[0]), parseFloat(nums[1]));
+  function fromUrl(text) {
+    if (!/:\/\/|^\s*geo:|goo\.gl\//i.test(text)) return null;
+    let t = text;
+    try { t = decodeURIComponent(text); } catch (_) { /* 不完整的 % 編碼：用原文 */ }
+    for (const re of URL_PATTERNS) {
+      const m = re.exec(t);
+      const ll = m && clampLL(parseFloat(m[1]), parseFloat(m[2]));
+      if (ll) return ll;
     }
     return null;
+  }
+
+  /** 全形、中文、各種引號與破折號統一成 ASCII 的 ° ' " N S E W */
+  function normCoord(str) {
+    return String(str)
+      .replace(/[！-～]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xFEE0))
+      .replace(/[\u200b-\u200f\u202a-\u202e\u2060\ufeff]/g, '')
+      .replace(/北[緯纬]/g, ' N ').replace(/南[緯纬]/g, ' S ')
+      .replace(/[東东][經经]/g, ' E ').replace(/西[經经]/g, ' W ')
+      .replace(/[度˚º]/g, '°')
+      .replace(/[秒”“″]|''|’’|′′/g, '"')
+      .replace(/[分’‘′`´]/g, "'")
+      .replace(/、/g, ',')
+      .replace(/[−–—]/g, '-')
+      .replace(/(\d)-(?=\d)/g, '$1 ');      // 23-28-12 的橫線是分隔，不是負號
+  }
+
+  // 依序：緯度/經度標籤、單獨的 N S E W、數字（連同黏在後面的字）、° ' "、分隔、其他字
+  const TOKEN = new RegExp([
+    '(latitude|longitude|lat|lng|long|lon|[緯纬經经]°)(?![a-z])',   // 「緯度」的度已先換成 °
+    '([NSEW])(?![a-z])',
+    '([-+]?\\d+(?:\\.\\d+)?)([a-z]*)',
+    '([°\'"])',
+    '([,;/|\\n])',
+    '([a-z][a-z0-9]*|[\\u3400-\\u9fff]+)',
+  ].join('|'), 'gi');
+
+  /**
+   * 把文字拆成一個個「座標分量」：
+   *   { v, axis:'lat'|'lng'|null, hemi, unit(有 °), n(幾段), fd(小數位數), p }
+   * 夾雜其他字（地名、編號）時，沒有單位的數字不會自動湊成「度分秒」——
+   * 「站1 23.47 120.95」不可以被讀成 1°23.47′。
+   */
+  function components(text) {
+    const toks = [];
+    let free = false, m;
+    TOKEN.lastIndex = 0;
+    while ((m = TOKEN.exec(text))) {
+      if (m[1]) toks.push({ k: 'label', axis: /^(la|[緯纬])/i.test(m[1]) ? 'lat' : 'lng' });
+      else if (m[2]) toks.push({ k: 'hemi', h: m[2].toUpperCase() });
+      else if (m[3]) {
+        const tail = m[4].toUpperCase();
+        if (tail && !/^[NSEW]$/.test(tail)) { free = true; toks.push({ k: 'other' }); continue; }  // 3952m、15z
+        toks.push({ k: 'num', s: m[3] });
+        if (tail) toks.push({ k: 'hemi', h: tail });
+      } else if (m[5]) toks.push({ k: 'unit', u: m[5] });
+      else if (m[6]) toks.push({ k: 'sep' });
+      else { free = true; toks.push({ k: 'other' }); }
+    }
+
+    const out = [];
+    let cur = null, hemi = null, label = null, bad = false;
+    const fdOf = (str) => (str.split('.')[1] || '').length;
+    const close = () => {
+      if (!cur) return;
+      const [d, mi, se] = cur.p;
+      let v = Math.abs(d) + (mi || 0) / 60 + (se || 0) / 3600;
+      if (cur.neg || cur.hemi === 'S' || cur.hemi === 'W') v = -v;
+      const axis = cur.hemi ? (/[NS]/.test(cur.hemi) ? 'lat' : 'lng') : cur.label;
+      out.push({ v, axis, hemi: !!cur.hemi, unit: cur.unit, n: cur.p.length, fd: cur.fd, p: cur.p });
+      cur = null;
+    };
+    toks.forEach((t) => {
+      if (t.k === 'num') {
+        const v = parseFloat(t.s), fd = fdOf(t.s);
+        const joins = cur && cur.p.length < 3 && !cur.fd && !/^[-+]/.test(t.s) && v < 60 && (cur.unit || !free);
+        if (joins) { cur.p.push(v); cur.fd = fd; return; }
+        const afterDeg = !!(cur && cur.unit);
+        close();
+        cur = { p: [v], neg: t.s[0] === '-', fd, unit: false, hemi, label, afterDeg };
+        hemi = null; label = null;
+      } else if (t.k === 'unit') {
+        if (!cur) return;
+        if (t.u !== '°') { if (cur.p.length === 1 && cur.afterDeg) bad = true; return; }   // 23°75'：分、秒超過 60
+        if (cur.p.length === 1) cur.unit = true;
+        else if (!cur.unit) {                                   // 「1 23°28'」：1 是編號，度從 23 開始
+          const d = cur.p.pop(), fd = cur.fd;
+          cur.fd = 0; close();
+          cur = { p: [d], neg: false, fd, unit: true, hemi: null, label: null, afterDeg: false };
+        }
+      } else if (t.k === 'hemi') {
+        if (cur && !cur.hemi) { cur.hemi = t.h; close(); }     // 23.47N：字母在後
+        else { close(); hemi = t.h; }                           // N23.47：字母在前
+      } else if (t.k === 'label') { close(); label = t.axis; }
+      else { close(); if (t.k === 'other') { hemi = null; label = null; } }
+    });
+    close();
+    return { list: bad ? [] : out, free };
+  }
+
+  /**
+   * 解析一對座標，回傳 {lat, lng} 或 null。
+   * 原則：看不懂就回傳 null，不要猜 —— 猜錯會把站臺放到地球另一邊，
+   * 使用者只看得到「新增成功」卻找不到它。
+   */
+  function parseLatLng(str) {
+    if (str == null) return null;
+    const url = fromUrl(String(str));
+    if (url) return url;
+    const { list, free } = components(normCoord(String(str).replace(URL_RE, ' ; ')));
+
+    const cands = [];
+    for (let i = 0; i + 1 < list.length; i++) {
+      const a = list[i], b = list[i + 1];
+      if (a.hemi !== b.hemi) continue;                          // 一個有 N/E、一個沒有：湊不成一對
+      if (a.axis && b.axis && a.axis === b.axis) continue;
+      const units = a.unit && b.unit;
+      if (!units && a.n !== b.n) continue;                      // 「1 23.47N 120.95E」：寫法不一致
+      let lat = a, lng = b, swapped = false;
+      if (a.axis === 'lng' || b.axis === 'lat') { lat = b; lng = a; }
+      else if (!a.axis && !b.axis && Math.abs(a.v) > 90) { lat = b; lng = a; swapped = true; }   // 經度在前
+      const ll = clampLL(lat.v, lng.v);
+      if (!ll) continue;
+      if (units || a.hemi) return ll;
+      if (a.n === 1 && a.fd && b.fd) cands.push({ ll, score: Math.min(a.fd, b.fd), first: i === 0 && !swapped });
+      else if (!free && list.length === 2) return ll;           // 整數太容易是編號、樓層、海拔，只在單獨出現時採用
+    }
+    // 好幾個小數（天線高、海拔混在裡面）：座標的小數位數最多。分不出來就不猜。
+    if (cands.length) {
+      const top = Math.max(...cands.map((c) => c.score)), best = cands.filter((c) => c.score === top);
+      if (best.length === 1) return best[0].ll;
+      if (!free && best[0].first) return best[0].ll;
+      return null;
+    }
+    // 「23 45」：兩個整數、沒有逗號，會先被當成度分；整串只有這兩個數字時視為一對
+    if (list.length === 1 && !free && !list[0].hemi && !list[0].unit && list[0].n === 2) {
+      return clampLL(list[0].p[0], list[0].p[1]);
+    }
+    return null;
+  }
+
+  /** parseLatLng 看不懂時，告訴使用者原因與下一步（看得懂或空白回傳 ''） */
+  function coordProblem(str) {
+    const s = String(str == null ? '' : str).trim();
+    if (!s || parseLatLng(s)) return '';
+    if (/goo\.gl\//i.test(s)) {
+      return '這是 Google 地圖的短網址，裡面沒有座標。請在 Google 地圖長按那個地點，往上滑找到座標數字，點一下複製，再貼到這裡。';
+    }
+    if (/:\/\//.test(s)) return '這個網址裡找不到座標，請改貼座標數字，例如 23.47, 120.957。';
+    const nums = (normCoord(s).match(/\d+(?:\.\d+)?/g) || []).map(Number);
+    if (nums.some((n) => n >= 1e5 && n < 4e5) && nums.some((n) => n >= 2.3e6 && n < 2.9e6)) {
+      return '這看起來是 TWD97／TWD67 二度分帶座標，這裡只認得經緯度，請先轉換再貼上。';
+    }
+    return '看不懂這串座標。請貼成像 23.47, 120.957 或 23°28\'12"N 120°57\'26"E 的樣子。';
   }
 
   function clampLL(lat, lng) {
@@ -202,5 +338,5 @@
     return { stations: csv.stations, markers: csv.markers, mode: 'append' };
   }
 
-  global.Parse = { parseStations, parseCSV, parseGPX, parseLatLng, parseCoordComponent };
+  global.Parse = { parseStations, parseCSV, parseGPX, parseLatLng, parseCoordComponent, coordProblem };
 })(typeof window !== 'undefined' ? window : globalThis);

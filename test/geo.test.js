@@ -153,6 +153,57 @@ async function runParseTests() {
   });
   ok('無效座標回傳 null', Parse.parseLatLng('abc') === null && Parse.parseLatLng('999,999') === null);
 
+  // 看得懂的寫法：每一組裡全部都要解析到同一點
+  const YS = [23 + 28 / 60 + 12 / 3600, 120 + 57 / 60 + 26 / 3600];   // 23°28'12" 120°57'26"
+  const DEC = [23.47, 120.9573];
+  const same = (name, want, list) => {
+    const bad = list.filter((s) => {
+      const r = Parse.parseLatLng(s);
+      return !(r && Math.abs(r.lat - want[0]) < 2e-5 && Math.abs(r.lng - want[1]) < 2e-5);
+    });
+    ok(name, bad.length === 0);
+    bad.forEach((s) => console.log('      解析錯誤：', JSON.stringify(s), '→', JSON.stringify(Parse.parseLatLng(s))));
+  };
+  same('中文度分秒（北緯／東經，順序顛倒也行）', YS, ['北緯23°28\'12" 東經120°57\'26"',
+    '北緯23度28分12秒，東經120度57分26秒', '東經120度57分26秒 北緯23度28分12秒']);
+  same('度分秒沒寫 N/E、各種引號', YS, ['23°28\'12" 120°57\'26"', '23 28 12 120 57 26', '23 28 12, 120 57 26',
+    '23-28-12N 120-57-26E', "23°28'12''N 120°57'26''E", '23°28′12″N 120°57′26″E', '23º28’12”N, 120º57’26”E',
+    '1 23°28\'12"N 120°57\'26"E', '玉山 23°28\'12"N 120°57\'26"E']);
+  same('經度寫在前面', DEC, ['120.9573, 23.4700', 'E120.9573N23.4700', '120.9573E23.4700N',
+    '經度120.9573 緯度23.47', '[120.9573, 23.47]', '120.9573,23.4700,100.5']);
+  same('全形字、標籤、換行、隱形字元', DEC, ['２３．４７，１２０．９５７３', '緯度：23.47 經度：120.9573',
+    'Latitude 23.47 Longitude 120.9573', '{"lat":"23.47","lng":"120.9573"}', '23.47\n120.9573', '\u202a23.47, 120.9573\u202c']);
+  same('夾雜地名、編號、海拔、天線高', DEC, ['玉山23.47,120.9573', '玉山主峰 3952m 23.47, 120.9573',
+    '站1 23.47 120.9573', '1, 23.47, 120.9573', '23.47, 120.9573, 3952', '天線 6.5 23.4700 120.9573', 'WGS84 23.47 120.9573']);
+  same('地圖網址（Google／Apple／OSM／geo:）', DEC, [
+    'https://www.google.com/maps/place/%E7%8E%89%E5%B1%B1/@23.4699,120.9571,15z/data=!4m6!3m5!1s0x346ec1!8m2!3d23.47!4d120.9573',
+    'https://www.google.com/maps/@23.47,120.9573,15z', 'https://www.google.com/maps/search/?api=1&query=23.47%2C120.9573',
+    'https://www.google.com/maps/search/23.47,+120.9573?entry=tts', 'https://maps.apple.com/?ll=23.47,120.9573&q=Pin',
+    'https://maps.apple.com/place?coordinate=23.47,120.9573&name=x', 'https://www.openstreetmap.org/#map=15/23.47/120.9573',
+    'geo:23.47,120.9573?z=15', '玉山 23.47,120.9573 https://maps.app.goo.gl/x0Yz0AbC12']);
+  // 看不懂就要說看不懂：猜錯會把站臺放到地球另一邊（曾把短網址解成緯度 0、經度 0）
+  const garbage = ['https://maps.app.goo.gl/x0Yz0AbC12dE3fG4', 'maps.app.goo.gl/12ab34', 'https://example.com/12/34',
+    'https://www.google.com/maps/place/%E7%8E%89%E5%B1%B1', 'TWD97 245648 2596286', '245648, 2596286', 'C2GQ+4X 玉山',
+    '1 23.47 120.9573', '1 23.47N 120.9573E', '站1 號2', '玉山 3952', '0912-345-678', '23.47', '23.47N 120.95',
+    '台中市西屯區台灣大道三段99號', '100號 3樓', '2026/12/24 04:13', "23°75'N 120°57'E", '23°28\'75"N 120°57\'26"E', '23 75 N 120 57 E'];
+  const guessed = garbage.filter((s) => Parse.parseLatLng(s) !== null);
+  ok('不是座標的文字一律不猜', guessed.length === 0);
+  guessed.forEach((s) => console.log('      不該解析：', JSON.stringify(s), '→', JSON.stringify(Parse.parseLatLng(s))));
+  ok('看不懂時說得出原因', /短網址/.test(Parse.coordProblem('https://maps.app.goo.gl/x0Y')) &&
+    /TWD97/.test(Parse.coordProblem('245648, 2596286')) && /網址/.test(Parse.coordProblem('https://example.com/1')) &&
+    /看不懂/.test(Parse.coordProblem('xyz')) && Parse.coordProblem('') === '' && Parse.coordProblem('23.47,120.95') === '');
+
+  console.log('parse/geo — 海拔不知道 ≠ 0');
+  const noAlt = Parse.parseStations('name,lat,lng,alt,type\n甲,23.4,120.9,,\n乙,23.4,120.9,0,\n丙,23.4,120.9,abc,標註\n', 'x.csv');
+  ok('CSV 沒填海拔 → null，填 0 才是 0', noAlt.stations[0].alt === null && noAlt.stations[1].alt === 0 && noAlt.markers[0].alt === null);
+  ok('CSV 沒有海拔欄位 → null', Parse.parseStations('lat,lng\n23.4,120.9\n', 'x.csv').stations[0].alt === null);
+  ok('GPX 沒有 <ele> → null', r2.stations[1].alt === null);
+  ok('altKnown：null／空白／未填都是不知道，0 是知道', !Geo.altKnown({ alt: null }) && !Geo.altKnown({ alt: '' }) &&
+    !Geo.altKnown({}) && !Geo.altKnown(null) && !Geo.altKnown({ alt: NaN }) && Geo.altKnown({ alt: 0 }) && Geo.altKnown({ alt: 3952 }));
+  ok('altKnown：填了真實高度就算知道', Geo.altKnown({ alt: null, trueAlt: 3080 }));
+  ok('山峰與標註不加預設天線，站臺才加', Geo.targetTopAlt({ type: 'peak', alt: 3952 }, 6) === 3952 &&
+    Geo.targetTopAlt({ type: 'marker', alt: 100 }, 6) === 100 && Geo.targetTopAlt({ type: 'station', alt: 100 }, 6) === 106);
+
   console.log('geo/elevation — 目標真實高度覆蓋');
   ok('無 trueAlt → 海拔+天線', Geo.targetTopAlt({ alt: 1000, antenna: 30 }) === 1030);
   ok('有 trueAlt → 覆蓋為優先高度', Geo.targetTopAlt({ alt: 1000, antenna: 30, trueAlt: 3080 }) === 3080);

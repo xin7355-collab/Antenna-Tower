@@ -39,30 +39,36 @@
     <!-- 側邊資訊面板 -->
     <aside class="panel">
       <div class="me-box">
-        <div class="me-title">📍 我的位置 <button id="btn-locate" title="使用 GPS 定位">定位</button></div>
+        <div class="me-title">📍 我的位置
+          <button id="btn-mecoord" class="ghost" title="用座標指定我的位置">輸入座標</button>
+          <button id="btn-locate" title="用 GPS 取得我現在的位置">GPS 定位</button>
+        </div>
         <div id="me-coord" class="me-coord"></div>
+        <div id="me-warn" class="me-warn"></div>
+      </div>
+
+      <div class="add-box">
+        <div class="add-title">➕ 新增站臺／標註</div>
         <div class="paste-row">
-          <input id="paste-coord" type="text" placeholder="貼上座標（任何格式，如 23°28'N 120°57'E）" />
+          <input id="paste-coord" type="text" enterkeyhint="done" autocomplete="off" autocapitalize="off"
+            autocorrect="off" spellcheck="false" placeholder="貼上座標，如 23.47, 120.957" />
         </div>
+        <div class="add-src">
+          <button id="btn-pickmap">🗺️ 在地圖上點選</button>
+          <button id="btn-fillgps">📍 填入目前位置</button>
+        </div>
+        <div id="add-preview" class="add-preview"></div>
         <div class="paste-btns">
-          <button id="btn-paste" title="把座標設為我的位置">📍 設為我的位置</button>
-          <button id="btn-addstation" title="用座標新增一個標點/站臺">➕ 新增站臺</button>
-          <button id="btn-addmarker" title="用座標新增一個自訂位置標註">📌 新增標註</button>
+          <button id="btn-addstation">📡 新增站臺</button>
+          <button id="btn-addmarker">📌 新增標註</button>
         </div>
-        <div class="clickadds">
-          <label>地圖點擊新增
-            <select id="opt-clickadds">
-              <option value="station">📡 站臺</option>
-              <option value="marker">📌 標註</option>
-            </select>
-          </label>
-        </div>
-        <div class="data-btns">
-          <button id="btn-export" title="匯出站臺資料 JSON">匯出</button>
-          <button id="btn-import" title="匯入站臺資料 JSON">匯入</button>
-          <button id="btn-reset" title="還原為預設資料">還原預設</button>
-          <input id="file-import" type="file" accept=".json,.csv,.tsv,.gpx,application/json,text/csv" hidden />
-        </div>
+      </div>
+
+      <div class="data-btns">
+        <button id="btn-export" title="匯出站臺資料 JSON">匯出</button>
+        <button id="btn-import" title="匯入站臺資料 JSON／CSV／GPX">匯入</button>
+        <button id="btn-reset" title="還原為預設資料">還原預設</button>
+        <input id="file-import" type="file" accept=".json,.csv,.tsv,.gpx,application/json,text/csv" hidden />
       </div>
 
       <div class="grp-box">
@@ -185,7 +191,7 @@
           <span><b class="b-bad">擋</b>被山擋住</span>
           <span>⭐最佳可通</span>
         </div>
-        <div class="tip">💡 在地圖上點空白處會新增站臺或標註（依上方「地圖點擊新增」設定）；點既有項目可選取/編輯。移動位置請用「定位」「貼上座標」或編輯裡的「移動」（已關閉手動拖曳，避免誤拖）。</div>
+        <div class="tip">💡 點地圖空白處會先顯示那裡的海拔和距離，再決定要不要新增；點既有項目可選取／編輯。要移動既有項目，請用編輯裡的「移動」（已關閉手動拖曳，避免誤拖）。</div>
         <div class="ver-row"><span id="app-version"></span><button id="btn-update">檢查更新</button></div>
       </div>
     </aside>
