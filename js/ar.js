@@ -817,8 +817,16 @@
         const half = Math.min(c.w / 2 + 4, W / 2);
         c.xl = Math.max(half, Math.min(W - half, c.x));
       });
+      // HUD、方向箭頭、按鈕也佔位置：標籤壓在底下只露半截反而看不懂，乾脆不畫。
+      // HUD 要先畫好才知道它佔多大。
+      const selTgt = [...st.stations, ...st.peaks, ...(st.markers || [])].find((t) => t.id === st.selectedId);
+      this._blocks = [];
+      this._paintAimHud(selTgt, me, st, proj);
+      const covered = (c) => this._blocks.some((b) =>
+        c.xl + c.w / 2 > b.l && c.xl - c.w / 2 < b.r && c.y + 2 > b.t && c.y - 42 < b.b);
       const placed = [];
       cand.sort((a, b) => b.prio - a.prio).forEach((c) => {
+        if (!c.selected && covered(c)) return;
         const hit = placed.some((p) =>
           Math.abs(p.xl - c.xl) < (p.w + c.w) / 2 && Math.abs(p.y - c.y) < 40);
         if (!c.selected && hit) return;
@@ -858,15 +866,16 @@
       this._placed = placed; // 供點擊判定用（見 _tap）
 
       this._paintAim(aim, W, H);
-
-      // 對準 HUD：手機當天線仰角/方位對準器
-      const selTgt = [...st.stations, ...st.peaks, ...(st.markers || [])].find((t) => t.id === st.selectedId);
-      this._paintAimHud(selTgt, me, st, proj);
     }
 
     // 對準 HUD：把手機當成天線對準器，即時比對「目前朝向」與「目標仰角/方位」
     _paintAimHud(target, me, st, proj) {
-      if (!target) { this.$aimhud.style.display = 'none'; this.$dir.style.display = 'none'; return; }
+      const W = this.root.clientWidth, H = this.root.clientHeight;
+      if (!target) {
+        this.$aimhud.style.display = 'none'; this.$dir.style.display = 'none';
+        this._blocks.push(this._arrowBand(H, [W, H, 'none'].join('|')).ctl);
+        return;
+      }
       const brg = Geo.bearing(me, target);
       const dist = Geo.distance(me, target);
       const status = this._sensorNote();
@@ -880,6 +889,8 @@
           `<div class="hud-row">手機朝向 <b>${Math.round(this.heading) % 360}° ${Geo.compass8(this.heading)}</b>` +
           `　仰角 <b>${deg1(this.pitch)}°</b></div>` +
           `<div class="hud-note">沒有方向可以對準，請點選其他站臺或山峰</div>` + status;
+        const b = this._arrowBand(H, [W, H, target.id, target.name, 'here', status.length].join('|'));
+        this._blocks.push(b.hud, b.ctl);
         return;
       }
       const obsAlt = (me.alt || 0) + (me.antenna || 0);
@@ -890,7 +901,6 @@
       const elMsg = elOK ? '✅ 對準' : (dEl > 0 ? '抬高 ▲ ' + Math.abs(dEl).toFixed(1) + '°' : '壓低 ▼ ' + Math.abs(dEl).toFixed(1) + '°');
       const azMsg = azOK ? '✅ 對準' : (dAz > 0 ? '右轉 ▶ ' + Math.abs(Math.round(dAz)) + '°' : '左轉 ◀ ' + Math.abs(Math.round(dAz)) + '°');
       // 目標在螢幕上的方向向量（右、下為正），用來畫指向箭頭
-      const W = this.root.clientWidth, H = this.root.clientHeight;
       const pt = proj ? proj(brg, elev) : { front: false };
       let vx, vy;
       if (pt.front) { vx = pt.x - W / 2; vy = pt.y - H / 2; }
@@ -925,7 +935,10 @@
         `<span class="hud-d">${azMsg}</span></div>` +
         (azOK && elOK ? `<div class="hud-locked">🔒 已對準目標！</div>` : '') +
         status;
-      this._paintDirArrow(target, offscreen && !locked, theta, W, H, dAz, dEl);
+      const key = [W, H, target.id, target.name, this.usingSensor, this.isFullscreen, locked, status.length].join('|');
+      const band = this._arrowBand(H, key);
+      this._blocks.push(band.hud, band.ctl);
+      this._paintDirArrow(target, offscreen && !locked, theta, W, H, dAz, dEl, band);
     }
 
     /** HUD 底部的一行說明：目前的方位可不可以相信 */
@@ -949,7 +962,12 @@
     _arrowBand(H, key) {
       if (!this._band || this._band.key !== key) {
         const hud = this.$aimhud, ctl = this.$controls;
-        this._band = { key, top: hud.offsetTop + hud.offsetHeight + 6, bottom: (ctl.offsetTop || H) - 6 };
+        const hl = (this.root.clientWidth - hud.offsetWidth) / 2, ht = hud.offsetTop;   // HUD 以 translateX 置中
+        this._band = {
+          key, top: ht + hud.offsetHeight + 6, bottom: (ctl.offsetTop || H) - 6,
+          hud: { l: hl, r: hl + hud.offsetWidth, t: ht, b: ht + hud.offsetHeight },
+          ctl: { l: ctl.offsetLeft, r: ctl.offsetLeft + ctl.offsetWidth, t: ctl.offsetTop, b: H },
+        };
       }
       return this._band;
     }
@@ -958,11 +976,10 @@
      * 目標不在畫面內時，在畫面邊緣畫一個大箭頭指向它（像導航 App 那樣），
      * 箭頭旁寫「右轉 127°」之類的提示。目標進到畫面內就收起來，改由瞄準圈標示。
      */
-    _paintDirArrow(target, show, theta, W, H, dAz, dEl) {
+    _paintDirArrow(target, show, theta, W, H, dAz, dEl, band) {
       if (!show) { this.$dir.style.display = 'none'; return; }
       const rad = theta * Math.PI / 180;
       // 沿橢圓放在邊緣附近，但不蓋住上方 HUD 與下方按鈕（整組約 96px 高）
-      const band = this._arrowBand(H, [W, H, target.id, target.name, this.usingSensor, this._sensorNote().length].join('|'));
       const top = band.top + 48, bottom = Math.max(top, band.bottom - 48);
       const rx = W / 2 - 46, ry = (bottom - top) / 2;
       const cx = W / 2 + rx * Math.cos(rad), cy = (top + bottom) / 2 + ry * Math.sin(rad);
@@ -974,6 +991,8 @@
       const tw = Math.max(textWidth(target.name, 12), textWidth(hint, 12)) + 18;
       const shift = Math.max(6 - (cx - tw / 2), Math.min(0, W - 6 - (cx + tw / 2)));
       this.$dir.style.display = 'flex';     // 不能用 block：會蓋掉置中排版，箭頭偏左被切掉
+      this._blocks.push({ l: cx - 30, r: cx + 30, t: cy - 48, b: cy + 12 },
+        { l: cx + shift - tw / 2, r: cx + shift + tw / 2, t: cy + 10, b: cy + 48 });
       this.$dir.style.left = cx.toFixed(1) + 'px';
       this.$dir.style.top = cy.toFixed(1) + 'px';
       this.$dir.innerHTML =

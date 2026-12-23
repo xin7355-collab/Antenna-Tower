@@ -1412,6 +1412,14 @@
     // 預設選第一個站臺展示；跳過就在自己位置上的（沒有方向可對準）
     const first = state.stations.find((s) => Geo.distance(state.me, s) >= Geo.SAME_PLACE_M) || state.stations[0];
     if (first) select(first.id);
+
+    // 自動更新：使用中（羅盤、相機、對話框、打字）不打斷，只顯示提示列
+    if (global.Updater) {
+      Updater.init({
+        busy: () => arView.usingSensor || arView.camOn || !!document.querySelector('.ui-modal') ||
+          /^(INPUT|TEXTAREA|SELECT)$/.test((document.activeElement || {}).tagName || ''),
+      });
+    }
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);

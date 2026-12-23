@@ -5,8 +5,9 @@
  *
  * 為什麼不能直接用 webkitCompassHeading 與 beta−90：
  *   1. webkitCompassHeading 量的是「手機頂端（y 軸）」的水平方位。平拿時沒問題，
- *      但看 AR 時手機是直立的，頂端指向天空，它的水平方位不穩定；手機往後仰
- *      （抬頭看山、看星星）時還會突然反轉 180°。
+ *      但看 AR 時手機是直立的，頂端指向天空。實機錄影（iPhone，2026-12）量到：
+ *      鏡頭仰角 −28°～約 50° 讀數連續；抬過約 50° 就瞬間跳到另一個方位
+ *      （差 100～136°，不是剛好 180°）而且幾乎不再隨手機轉動。
  *   2. alpha/beta/gamma 是有先後順序的歐拉角，直立附近是萬向鎖：手機稍微歪一點，
  *      三個值就一起大跳，單獨拿 beta 當仰角是錯的。
  *
@@ -87,9 +88,10 @@
    * 目前這個姿勢下，羅盤讀數對應到「姿態座標」裡的哪個方位？可信度多高？
    *   level 2 手機頂端明確指向某個水平方向（平拿、前傾、橫拿）
    *   level 1 接近垂直：頂端的水平分量很小，歪個幾度讀數就可能差二三十度，
-   *           也可能反轉 180°，只拿來慢慢修正
-   *   level 0 後仰：很可能已經反轉，只在完全沒有參考時暫用
-   * 回傳 null 表示這個姿勢無法使用（例如直立時又歪得很厲害）。
+   *           只拿來慢慢修正
+   *   level 0 後仰 20～45°：只在完全沒有參考時暫用
+   * 回傳 null 表示這個姿勢無法使用（後仰超過 45°，或直立時又歪得很厲害）。
+   * 45° 是實機上讀數開始亂跳的 50° 再留一點餘裕。
    */
   function compassRef(ax) {
     const y = ax.y, f = [-ax.z[0], -ax.z[1], -ax.z[2]];
@@ -99,7 +101,7 @@
     if (yh >= 0.5) {
       if (fh < 0.2) return f[2] < 0 ? { az: azOf(y), level: 2 } : null;   // 平放 / 螢幕朝下
       if (along > -0.5) return f[2] < 0.7 ? { az: azOf(y), level: 2 } : null;
-      return tilt < 0.3 ? { az: azOf([-ax.x[1], ax.x[0], 0]), level: 0 } : null;
+      return tilt < 0.3 && f[2] < 0.7 ? { az: azOf([-ax.x[1], ax.x[0], 0]), level: 0 } : null;
     }
     if (tilt > 0.2) return null;
     // 略前傾、又沒有歪：頂端方位與鏡頭方位一致，一樣可信
@@ -205,7 +207,7 @@
       }
       if (dt > 0 && turn / dt > 60) return;
 
-      let diff = norm180(want - this.offset);
+      const diff = norm180(want - this.offset);
       if (ref.level < this.level) {
         if (ref.level === 0) return;               // 後仰時的讀數不拿來改已經可信的校正
       } else if (ref.level > this.level) {
@@ -213,9 +215,6 @@
         this._tFast = now; this._tOff = null;
         if (Math.abs(diff) > 15) { this.offset += diff; return; }
       }
-      // 接近垂直時的 180° 反轉：軸線仍是對的，只是前後顛倒
-      if (ref.level < 2 && Math.abs(diff) > 120) diff = norm180(diff + 180);
-
       // 可信度較低的讀數只慢慢修正（夠抵銷陀螺儀每分鐘一兩度的漂移就好）
       if (ref.level < this.level) {
         this.offset += diff * (1 - Math.exp(-dt / 20));

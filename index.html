@@ -16,6 +16,8 @@
   <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png" />
   <link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png" />
   <link rel="stylesheet" href="vendor/leaflet/leaflet.css" />
+  <!-- 版本號由部署流程填入（見 js/update.js）；本機預覽時保持佔位字串 -->
+  <script>window.APP_BUILD = '__BUILD__'; window.APP_BUILD_TIME = '__BUILD_TIME__';</script>
   <!-- 快取破除：每次載入都抓最新樣式，避免瀏覽器沿用舊版 -->
   <script>document.write('<link rel="stylesheet" href="css/style.css?v=' + Date.now() + '">');</script>
 </head>
@@ -184,6 +186,7 @@
           <span>⭐最佳可通</span>
         </div>
         <div class="tip">💡 在地圖上點空白處會新增站臺或標註（依上方「地圖點擊新增」設定）；點既有項目可選取/編輯。移動位置請用「定位」「貼上座標」或編輯裡的「移動」（已關閉手動拖曳，避免誤拖）。</div>
+        <div class="ver-row"><span id="app-version"></span><button id="btn-update">檢查更新</button></div>
       </div>
     </aside>
   </main>
@@ -195,7 +198,7 @@
     (function () {
       var v = Date.now();
       ['js/geo.js', 'js/elevation.js', 'js/parse.js', 'js/sky.js', 'js/groups.js', 'js/ui.js', 'js/data.js',
-       'js/sats.js', 'js/map.js', 'js/attitude.js', 'js/ar.js', 'js/app.js'].forEach(function (f) {
+       'js/sats.js', 'js/map.js', 'js/attitude.js', 'js/ar.js', 'js/update.js', 'js/app.js'].forEach(function (f) {
         document.write('<script src="' + f + '?v=' + v + '"><\/script>');
       });
     })();

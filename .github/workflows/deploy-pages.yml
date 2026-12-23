@@ -29,6 +29,17 @@ jobs:
         with:
           enablement: true
 
+      # App 靠這個版本號判斷要不要更新（js/update.js）。iPhone 加入主畫面後
+      # 不會自己重新載入，沒有它就會一直停在舊版。
+      - name: Stamp build version
+        run: |
+          BUILD=$(git rev-parse --short=7 HEAD)
+          TIME=$(TZ=Asia/Taipei git log -1 --date=format-local:'%m/%d %H:%M' --format=%cd)
+          sed -i "s/__BUILD__/${BUILD}/; s#__BUILD_TIME__#${TIME}#" index.html
+          printf '{"build":"%s","time":"%s"}\n' "$BUILD" "$TIME" > version.json
+          grep -q "APP_BUILD = '${BUILD}'" index.html
+          cat version.json
+
       - name: Upload site artifact
         uses: actions/upload-pages-artifact@v3
         with:
