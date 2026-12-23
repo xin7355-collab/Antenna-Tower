@@ -6,7 +6,7 @@
  * 藍色瞄準線（含遮蔽狀態）。
  *
  * 方向來源：
- *   - 手機（HTTPS）：DeviceOrientation 羅盤 + 俯仰角
+ *   - 手機（HTTPS）：DeviceOrientation，由 attitude.js 換算成方位/仰角/傾斜
  *   - 桌機：滑鼠/觸控左右拖曳改變視向（heading），上下拖曳改變俯仰
  * 相機背景（選用）：getUserMedia，若不可用則以漸層天空取代。
  */
@@ -41,6 +41,9 @@
     return w;
   }
 
+  /** 角度取一位小數；把 -0.04 之類的寫成 0.0 而不是 -0.0 */
+  const deg1 = (v) => (Math.round(v * 10) / 10 + 0).toFixed(1);
+
   /** 提示訊息。有 ui.js 就用浮動提示，沒有才退回 alert。 */
   function notify(msg, kind, ms) {
     if (global.UI && global.UI.toast) global.UI.toast(msg, kind, ms);
@@ -67,25 +70,29 @@
    * 還另外誇大，開相機對照實景時，離中心越遠的山偏得越多。透視投影下
    * 水平與垂直同一個比例尺，地平線是一條直線，與相機畫面一致。
    *
+   * roll 是手機左右歪的角度（正 = 順時針）。相機畫面會跟著歪，疊加也要
+   * 跟著轉，不然歪 5° 時畫面邊緣的山就對不上了。
+   *
    * @returns proj(az, alt) → {x, y, front}；front=false 表示在背後看不到。
-   *          另附 proj.f（焦距 px）、proj.horizonY、proj.vfov。
+   *          另附 proj.f（焦距 px）、proj.horizonY（roll = 0 時的地平線）、proj.vfov。
    */
-  function makeProjection(heading, pitch, hfov, W, H) {
+  function makeProjection(heading, pitch, hfov, W, H, roll) {
     const rad = Math.PI / 180;
     const h = heading * rad, p = pitch * rad;
     const sh = Math.sin(h), ch = Math.cos(h), sp = Math.sin(p), cp = Math.cos(p);
     const f = (W / 2) / Math.tan((hfov * rad) / 2);
     // 相機三軸（以 東、北、上 表示）：F 正前方、R 右方、U 畫面上方
     const Fx = cp * sh, Fy = cp * ch, Fz = sp;
-    const Rx = ch, Ry = -sh;
-    const Ux = -sh * sp, Uy = -ch * sp, Uz = cp;
+    const cr = Math.cos((roll || 0) * rad), sr = Math.sin((roll || 0) * rad);
+    const Rx = ch * cr + sh * sp * sr, Ry = -sh * cr + ch * sp * sr, Rz = -cp * sr;
+    const Ux = -sh * sp * cr + ch * sr, Uy = -ch * sp * cr - sh * sr, Uz = cp * cr;
     const proj = (az, alt) => {
       const a = az * rad, e = alt * rad, ce = Math.cos(e);
       const vx = ce * Math.sin(a), vy = ce * Math.cos(a), vz = Math.sin(e);
       const zc = vx * Fx + vy * Fy + vz * Fz;           // 沿視線方向的深度
       if (zc < 0.02) return { x: NaN, y: NaN, front: false };
       return {
-        x: W / 2 + (f * (vx * Rx + vy * Ry)) / zc,
+        x: W / 2 + (f * (vx * Rx + vy * Ry + vz * Rz)) / zc,
         y: H / 2 - (f * (vx * Ux + vy * Uy + vz * Uz)) / zc,
         front: true,
       };
@@ -125,6 +132,8 @@
       this.root = document.getElementById(rootId);
       this.heading = 315;  // 初始朝西北
       this.pitch = 6;      // 略微抬頭
+      this.roll = 0;       // 手機左右歪的角度（只有開羅盤時不為 0）
+      this.tracker = global.Attitude ? new Attitude.Tracker() : null;
       this.baseHfov = HFOV_DEFAULT;  // 沒開相機時的視野（設定裡的「視野」）
       this.hfov = HFOV_DEFAULT;      // 目前實際使用的視野；開相機時由鏡頭推算
       this.vfov = HFOV_DEFAULT;      // 由 hfov 與畫面長寬比推得，每次重繪更新
@@ -141,7 +150,6 @@
       this.root.innerHTML = `
         <video class="ar-cam" playsinline autoplay muted style="display:none"></video>
         <div class="ar-sky"></div>
-        <div class="ar-ground"></div>
         <div class="ar-horizon"></div>
         <svg class="ar-skyline" preserveAspectRatio="none"></svg>
         <div class="ar-compass"></div>
@@ -160,6 +168,8 @@
           <span class="ar-hint">拖曳轉視角・點山對準</span>
         </div>`;
       this.$sky = this.root.querySelector('.ar-sky');
+      this.$horizon = this.root.querySelector('.ar-horizon');
+      this.$controls = this.root.querySelector('.ar-controls');
       this.$labels = this.root.querySelector('.ar-labels');
       this.$compass = this.root.querySelector('.ar-compass');
       this.$ecliptic = this.root.querySelector('.ar-ecliptic');
@@ -243,7 +253,6 @@
       this.$sensorBtn = this.root.querySelector('[data-act="sensor"]');
       bindBtn(this.$sensorBtn, () => {
         if (this.usingSensor) this.disableSensor(); else this.enableSensor();
-        setTimeout(() => this._syncControlState(), 50);
       });
       this.$camBtn = this.root.querySelector('[data-act="camera"]');
       bindBtn(this.$camBtn, () => this.toggleCamera());
@@ -428,12 +437,19 @@
     }
 
     async enableSensor() {
-      if (this.usingSensor) return;   // 已開啟就別重複註冊，否則每次事件都做兩份工
+      // 已開啟（或正在等使用者按「允許」）就別重複註冊，否則每次事件都做兩份工
+      if (this.usingSensor || this._sensorBusy) return;
+      this._sensorBusy = true;
       try {
         if (typeof DeviceOrientationEvent !== 'undefined' &&
             typeof DeviceOrientationEvent.requestPermission === 'function') {
           const p = await DeviceOrientationEvent.requestPermission();
-          if (p !== 'granted') return notify('未授權方向感測器。請到 設定 → Safari → 動作與方向存取 開啟後重試。', 'warn');
+          if (p !== 'granted') {
+            const msg = '沒有取得「動作與方向」的權限。請完全關閉本 App 再重新開啟，按「羅盤」後選「允許」；' +
+              '若沒有跳出詢問，請到 設定 → Safari → 動作與方向存取 開啟。';
+            if (global.UI && UI.alert) UI.alert('無法開啟羅盤', msg); else notify(msg, 'warn', 6000);
+            return;
+          }
         }
         // 兩種事件都要聽（iOS 只有 deviceorientation + webkitCompassHeading，
         // Android 多半是 deviceorientationabsolute），但只採用其中一種來源：
@@ -442,55 +458,80 @@
         // alpha 為 null 的空事件，若無條件認定它可用，相對方位會被永久擋掉
         // ——羅盤就會完全不動。
         this._absSeen = false;
-        this._onAbs = (e) => { if (this._onOrient(e)) this._absSeen = true; };
-        this._onRel = (e) => { if (!this._absSeen) this._onOrient(e); };
+        this._gotOrient = false;
+        this._accWarned = false;
+        this.tracker.reset();
+        this._onAbs = (e) => { if (this._onOrient(e, true)) this._absSeen = true; };
+        this._onRel = (e) => { if (!this._absSeen) this._onOrient(e, false); };
         window.addEventListener('deviceorientationabsolute', this._onAbs, true);
         window.addEventListener('deviceorientation', this._onRel, true);
         this.usingSensor = true;
+        // 開了卻收不到資料（桌機、感測器被系統關閉）：自動關掉並說明，
+        // 不然畫面卡住不動、又因為「羅盤開著」而不能拖曳
+        clearTimeout(this._sensorTimer);
+        this._sensorTimer = setTimeout(() => {
+          if (!this.usingSensor || this._gotOrient) return;
+          this.disableSensor();
+          notify('收不到方向感測器的資料，已改回拖曳操作', 'warn', 5000);
+        }, 2500);
       } catch (err) { notify('此裝置不支援方向感測器', 'warn'); }
+      finally {
+        // 狀態要在「使用者回應權限詢問之後」才更新。以前是按下後 50ms 就更新，
+        // 那時還在等人按「允許」，按鈕永遠不會亮，再按一次反而把羅盤關掉。
+        this._sensorBusy = false;
+        this._syncControlState();
+        this._paint();
+      }
     }
 
     /** 關閉羅盤，回到拖曳操作 */
     disableSensor() {
       if (!this.usingSensor) return;
+      clearTimeout(this._sensorTimer);
       window.removeEventListener('deviceorientationabsolute', this._onAbs, true);
       window.removeEventListener('deviceorientation', this._onRel, true);
       this.usingSensor = false;
+      this.roll = 0;
+      this.pitch = clampPitch(this.pitch);
       this._syncControlState();
       if (this.h.onSensorOff) this.h.onSensorOff();
       this._paint();
     }
 
+    /** 畫面相對於手機自然方向轉了幾度（直拿 0，橫拿 ±90） */
+    _screenAngle() {
+      if (typeof window.orientation === 'number') return window.orientation;
+      const so = window.screen && window.screen.orientation;
+      return so && typeof so.angle === 'number' ? so.angle : 0;
+    }
+
     /** @returns {boolean} 這個事件是否真的提供了可用的方位角 */
-    _onOrient(e) {
-      // webkitCompassHeading（iOS）或 alpha（其他）
-      let hd = (typeof e.webkitCompassHeading === 'number' && isFinite(e.webkitCompassHeading))
-        ? e.webkitCompassHeading
-        : (e.alpha != null && isFinite(e.alpha) ? 360 - e.alpha : null);
-      // 磁偏角修正：感測器給的是「磁北」方位，AR 的目標方位都是「真北」。
-      // 台灣磁偏角約 -4.5°（西偏），不修正等於每個目標固定偏 4~5°。
-      if (hd != null) {
-        const decl = this.state && this.state.settings && isFinite(this.state.settings.declination)
-          ? Number(this.state.settings.declination) : -4.5;
-        hd = (hd + decl + 360) % 360;
-      }
-      // 圓周低通濾波，減少羅盤抖動（以 sin/cos 分量平滑角度）
-      const A = 0.25;
-      if (hd != null) {
-        const rad = Geo.toRad((hd + 360) % 360);
-        const prev = Geo.toRad(this.heading);
-        const s = A * Math.sin(rad) + (1 - A) * Math.sin(prev);
-        const c = A * Math.cos(rad) + (1 - A) * Math.cos(prev);
-        this.heading = (Geo.toDeg(Math.atan2(s, c)) + 360) % 360;
-      }
-      if (e.beta != null && isFinite(e.beta)) {
-        const target = clampPitch(e.beta - 90);
-        this.pitch = A * target + (1 - A) * this.pitch; // 俯仰角低通
+    _onOrient(e, absolute) {
+      const s = this.state && this.state.settings;
+      const a = this.tracker.update(e, {
+        now: typeof performance !== 'undefined' ? performance.now() : Date.now(),
+        screenAngle: this._screenAngle(),
+        // 感測器給的是「磁北」，AR 的目標方位都是「真北」。台灣磁偏角約 -4.5°
+        //（西偏），不修正等於每個目標固定偏 4~5°。
+        declination: s && isFinite(s.declination) ? Number(s.declination) : -4.5,
+        absolute,
+        heading: this.heading,
+      });
+      if (!a) return false;
+      this._gotOrient = true;
+      this._relative = a.relative;
+      // 開羅盤時不夾仰角：畫面要如實反映手機朝向，夾住反而會跟實景脫節
+      this.heading = a.heading;
+      this.pitch = a.pitch;
+      this.roll = a.roll;
+      if (this.tracker.poor && !this._accWarned) {
+        this._accWarned = true;
+        notify('🧭 羅盤受到干擾，方位可能偏很多。請遠離鐵門、車輛、磁吸手機殼，拿著手機在空中畫 8 字。', 'warn', 7000);
       }
       this._paint();
-      // 地圖的方向跟隨也用同一個（已修正磁偏角、已濾波的）方位
-      if (hd != null && this.h.onHeading) this.h.onHeading(this.heading);
-      return hd != null;
+      // 地圖的方向跟隨：手機平放時要看「畫面上方」指向哪，不是鏡頭朝哪
+      if (a.calibrated && this.h.onHeading) this.h.onHeading(a.mapHeading);
+      return a.calibrated;
     }
 
     /** 關閉相機並復原背景。開啟失敗時也走這裡收尾，避免卡在半開狀態。 */
@@ -625,16 +666,23 @@
       const W = this.root.clientWidth;
 
       // 透視投影（與相機成像一致）；垂直視野由畫面長寬比決定
-      const proj = makeProjection(this.heading, this.pitch, this.hfov, W, H);
+      const proj = makeProjection(this.heading, this.pitch, this.hfov, W, H, this.roll);
       this.vfov = proj.vfov;
 
-      // 天空/地面：地平線隨俯仰角上下移動（大幅低頭/抬頭時夾在合理範圍）
-      const horizonY = Math.max(-4 * H, Math.min(5 * H, proj.horizonY));
-      this.$sky.style.height = `${Math.max(0, horizonY)}px`;
-      this.root.querySelector('.ar-horizon').style.top = `${horizonY}px`;
-      this.root.querySelector('.ar-ground').style.top = `${horizonY}px`;
+      // 天空/地面：地平線隨仰角上下移動、隨手機歪斜轉動。用一個帶角度的漸層
+      // 畫（天空、地面都在裡面），不必放大元素再旋轉，手機上省記憶體。
+      const drop = Math.max(-4 * H, Math.min(4 * H, proj.horizonY - H / 2)); // 地平線在畫面中心下方多遠
+      const rr = this.roll * Math.PI / 180;
+      const gl = Math.abs(W * Math.sin(rr)) + Math.abs(H * Math.cos(rr));    // CSS 漸層線長度
+      const hz = gl / 2 + drop;
+      if (!this.camOn) {
+        this.$sky.style.background = `linear-gradient(${(180 - this.roll).toFixed(2)}deg,` +
+          `#3a5a80 ${Math.min(0, hz - 1).toFixed(1)}px,#9fb6c9 ${hz.toFixed(1)}px,` +
+          `#2f3a2a ${hz.toFixed(1)}px,#1a1f16 ${Math.max(gl, hz + 1).toFixed(1)}px)`;
+      }
+      this.$horizon.style.transform = `rotate(${(-this.roll).toFixed(2)}deg) translateY(${drop.toFixed(1)}px)`;
 
-      this._paintCompass(proj, W, horizonY);
+      this._paintCompass(proj, W, H);
 
       const angDiff = (a) => ((a - this.heading + 540) % 360) - 180;
       const obsAlt = (me.alt || 0) + (me.antenna || 0);
@@ -648,11 +696,10 @@
       const E = global.Elevation;
       this._paintSkyline(sl, angDiff, proj, W, H);
       // 標籤引線的落點：有輪廓就用稜線高度，沒有就退回地平線
-      const groundYAt = (az) => {
+      const footAt = (az) => {
         const e = E ? E.skylineElevAt(sl, az) : null;
-        if (e == null) return horizonY;
-        const p = proj(az, e);
-        return p.front ? Math.min(H, p.y) : horizonY;
+        const p = proj(az, e == null ? 0 : e);
+        return p.front ? p : null;
       };
       const canHide = !!(E && sl && sl.bp && isFinite(sl.obsAlt));
 
@@ -663,6 +710,7 @@
         const brg = Geo.bearing(me, t);
         if (Math.abs(angDiff(brg)) > 95) return;       // 在背後
         const dist = Geo.distance(me, t);
+        if (dist < Geo.SAME_PLACE_M) return;           // 就在腳下，沒有方向可標
         const tgtTop = Geo.targetTopAlt(t, st.settings.tgtAntenna);
         const elev = Geo.elevationAngle(obsAlt, tgtTop, dist, st.settings.withCurvature, K_DISPLAY);
         const pt = proj(brg, elev);
@@ -683,7 +731,7 @@
         cand.push({
           id: t.id, name: (isMarker && t.icon ? t.icon + ' ' : '') + t.name,
           kind: t.type, selected, status, stick: true, custom: !!t.custom, behind,
-          x: pt.x, y: pt.y, stickTo: groundYAt(brg), gcolor,
+          x: pt.x, y: pt.y, foot: footAt(brg), gcolor,
           sub: behind ? '被山擋住 · ' + sub : sub,
           // 看得到的優先佔位置；被擋住的在擁擠時讓出來
           prio: (selected ? 1e9 : 0)
@@ -785,14 +833,20 @@
         const cls = `arlbl arlbl-${c.kind}${c.selected ? ' arlbl-sel' : ''}${c.status ? ' arlbl-' + c.status : ''}` +
           `${c.custom ? ' arlbl-custom' : ''}${c.behind ? ' arlbl-behind' : ''}`;
         const xl = c.xl;
-        // 引線拉到該方位的稜線上（沒有輪廓資料時退回地平線）
-        const foot = c.stickTo != null ? c.stickTo : horizonY;
+        // 引線拉到該方位的稜線上（沒有輪廓資料時退回地平線）。手機歪著時
+        // 「正下方」在畫面上是斜的，所以引線要有角度，不能只給高度。
+        let len = 8, ang = -this.roll;
+        if (c.foot) {
+          const fx = c.foot.x - c.x, fy = c.foot.y - c.y, L = Math.hypot(fx, fy);
+          const down = fx * Math.sin(this.roll * Math.PI / 180) + fy * Math.cos(this.roll * Math.PI / 180);
+          if (down > 8) { len = Math.min(L, 2 * (W + H)); ang = Math.atan2(-fx, fy) * 180 / Math.PI; }
+        }
         const dx = (c.x - xl).toFixed(1);
         // 被山擋住的目標：標籤就放在它真正的方向上（落在山體裡、半透明），
         // 不畫引線 —— 引線是「從稜線往上指到目標」，對它不成立。
         const stick = c.stick && !c.behind
-          ? `<i class="arlbl-stick" style="height:${Math.max(8, foot - c.y)}px;` +
-            `left:calc(50% + ${dx}px);background:${c.gcolor || 'rgba(255,255,255,.55)'}"></i>`
+          ? `<i class="arlbl-stick" style="height:${len.toFixed(1)}px;` +
+            `left:calc(50% + ${dx}px);transform:rotate(${ang.toFixed(2)}deg);background:${c.gcolor || 'rgba(255,255,255,.55)'}"></i>`
           : '';
         // 群組色點：站臺的「通/繞/擋」用名稱顏色表示，群組則用這個色點區分
         const dot = c.gcolor ? `<i class="arlbl-dot" style="background:${c.gcolor}"></i>` : '';
@@ -815,6 +869,19 @@
       if (!target) { this.$aimhud.style.display = 'none'; this.$dir.style.display = 'none'; return; }
       const brg = Geo.bearing(me, target);
       const dist = Geo.distance(me, target);
+      const status = this._sensorNote();
+      // 目標就在我的位置上：沒有「哪個方向」可言。硬算會變成方位 0°、仰角 90°，
+      // 叫人對著天頂轉，看起來就像羅盤壞掉。
+      if (dist < Geo.SAME_PLACE_M) {
+        this.$dir.style.display = 'none';
+        this.$aimhud.style.display = 'block';
+        this.$aimhud.innerHTML =
+          `<div class="hud-name">📍 ${target.name} 就在你的位置</div>` +
+          `<div class="hud-row">手機朝向 <b>${Math.round(this.heading) % 360}° ${Geo.compass8(this.heading)}</b>` +
+          `　仰角 <b>${deg1(this.pitch)}°</b></div>` +
+          `<div class="hud-note">沒有方向可以對準，請點選其他站臺或山峰</div>` + status;
+        return;
+      }
       const obsAlt = (me.alt || 0) + (me.antenna || 0);
       const elev = Geo.elevationAngle(obsAlt, Geo.targetTopAlt(target, st.settings.tgtAntenna), dist, st.settings.withCurvature, K_DISPLAY);
       const dAz = ((brg - this.heading + 540) % 360) - 180; // 正=目標在右
@@ -834,12 +901,15 @@
         const m = Math.max(Math.abs(vx) / (W / 2), Math.abs(vy) / (H / 2), 1e-6);
         if (m < 1.2) { vx *= 1.2 / m; vy *= 1.2 / m; }
       }
+      if (!pt.front) {                                        // 角度差是以水平為準的，手機歪著要轉回畫面座標
+        const rr = this.roll * Math.PI / 180, x0 = vx, y0 = vy;
+        vx = x0 * Math.cos(rr) + y0 * Math.sin(rr);
+        vy = y0 * Math.cos(rr) - x0 * Math.sin(rr);
+      }
       const theta = Math.atan2(vy, vx) * 180 / Math.PI;      // 0°=右、90°=下
       const arrowRot = theta + 90;                            // 箭頭圖預設朝上
       const locked = azOK && elOK;
       const offscreen = Math.abs(vx) > W / 2 - 24 || Math.abs(vy) > H / 2 - 24;
-      this._paintDirArrow(target, offscreen && !locked, theta, W, H, dAz, dEl);
-
       const hudArrow = locked ? '<span class="hud-arrow ok">●</span>'
         : `<svg class="hud-arrow" viewBox="-12 -12 24 24" style="transform:rotate(${arrowRot.toFixed(1)}deg)">` +
           `<path d="M0 -10 L7 4 L2 2 L2 10 L-2 10 L-2 2 L-7 4 Z" fill="#ffd36b" stroke="#1a1200" stroke-width="1"/></svg>`;
@@ -848,13 +918,40 @@
       this.$aimhud.innerHTML =
         `<div class="hud-name">${hudArrow}🎯 ${target.name} · ${Geo.fmtDistance(dist)}</div>` +
         `<div class="hud-row ${elOK ? 'hud-ok' : ''}"><span class="hud-k">仰角</span>` +
-        `目前 <b>${this.pitch.toFixed(1)}°</b> → 目標 <b>${elev.toFixed(1)}°</b>` +
+        `目前 <b>${deg1(this.pitch)}°</b> → 目標 <b>${deg1(elev)}°</b>` +
         `<span class="hud-d">${elMsg}</span></div>` +
         `<div class="hud-row ${azOK ? 'hud-ok' : ''}"><span class="hud-k">方位</span>` +
-        `目前 <b>${Math.round(this.heading)}°</b> → 目標 <b>${Math.round(brg)}° ${Geo.compass8(brg)}</b>` +
+        `目前 <b>${Math.round(this.heading) % 360}°</b> → 目標 <b>${Math.round(brg) % 360}° ${Geo.compass8(brg)}</b>` +
         `<span class="hud-d">${azMsg}</span></div>` +
         (azOK && elOK ? `<div class="hud-locked">🔒 已對準目標！</div>` : '') +
-        (!this.usingSensor ? `<div class="hud-note">桌機為模擬值；手機請按 🧭 羅盤，「目前」才是手機真實朝向</div>` : '');
+        status;
+      this._paintDirArrow(target, offscreen && !locked, theta, W, H, dAz, dEl);
+    }
+
+    /** HUD 底部的一行說明：目前的方位可不可以相信 */
+    _sensorNote() {
+      let t = '', warn = true;
+      if (!this.usingSensor) { t = '桌機為模擬值；手機請按 🧭 羅盤，「目前」才是手機真實朝向'; warn = false; }
+      else if (!this._gotOrient) t = '等待感測器資料…';
+      else if (this._relative) t = '⚠ 此裝置沒有電子羅盤，方位僅供參考';
+      else if (!this.tracker.calibrated) t = '🧭 尋找北方中…請把手機放平一下再舉起';
+      else if (this.tracker.poor) {
+        const acc = this.tracker.accuracy;
+        t = `⚠ 羅盤受干擾${acc != null ? `（誤差約 ±${Math.round(acc)}°）` : ''}：遠離金屬、畫 8 字`;
+      }
+      return t ? `<div class="hud-note${warn ? ' hud-warn' : ''}">${t}</div>` : '';
+    }
+
+    /**
+     * 方向箭頭可以放的上下範圍：HUD 下緣到控制列上緣之間。以前箭頭會直接蓋在
+     * HUD 的方位讀數上。量尺寸會強迫瀏覽器排版，所以內容版面沒變就沿用上次的。
+     */
+    _arrowBand(H, key) {
+      if (!this._band || this._band.key !== key) {
+        const hud = this.$aimhud, ctl = this.$controls;
+        this._band = { key, top: hud.offsetTop + hud.offsetHeight + 6, bottom: (ctl.offsetTop || H) - 6 };
+      }
+      return this._band;
     }
 
     /**
@@ -864,9 +961,11 @@
     _paintDirArrow(target, show, theta, W, H, dAz, dEl) {
       if (!show) { this.$dir.style.display = 'none'; return; }
       const rad = theta * Math.PI / 180;
-      const rx = W / 2 - 46, ry = H / 2 - 70;
-      // 沿橢圓放在邊緣附近；目標在正後方時（|dAz|>90）往左右邊緣靠
-      const cx = W / 2 + rx * Math.cos(rad), cy = H / 2 + ry * Math.sin(rad);
+      // 沿橢圓放在邊緣附近，但不蓋住上方 HUD 與下方按鈕（整組約 96px 高）
+      const band = this._arrowBand(H, [W, H, target.id, target.name, this.usingSensor, this._sensorNote().length].join('|'));
+      const top = band.top + 48, bottom = Math.max(top, band.bottom - 48);
+      const rx = W / 2 - 46, ry = (bottom - top) / 2;
+      const cx = W / 2 + rx * Math.cos(rad), cy = (top + bottom) / 2 + ry * Math.sin(rad);
       const turn = Math.abs(dAz) >= 3
         ? (dAz > 0 ? `右轉 ${Math.round(Math.abs(dAz))}°` : `左轉 ${Math.round(Math.abs(dAz))}°`) : '';
       const tilt = Math.abs(dEl) >= 1 ? (dEl > 0 ? `抬高 ${Math.abs(dEl).toFixed(0)}°` : `壓低 ${Math.abs(dEl).toFixed(0)}°`) : '';
@@ -874,7 +973,7 @@
       // 說明文字比箭頭寬，箭頭貼在左右邊緣時會被切掉：把文字往畫面內推
       const tw = Math.max(textWidth(target.name, 12), textWidth(hint, 12)) + 18;
       const shift = Math.max(6 - (cx - tw / 2), Math.min(0, W - 6 - (cx + tw / 2)));
-      this.$dir.style.display = 'block';
+      this.$dir.style.display = 'flex';     // 不能用 block：會蓋掉置中排版，箭頭偏左被切掉
       this.$dir.style.left = cx.toFixed(1) + 'px';
       this.$dir.style.top = cy.toFixed(1) + 'px';
       this.$dir.innerHTML =
@@ -884,16 +983,15 @@
         `<div class="ar-dir-txt" style="transform:translateX(${shift.toFixed(1)}px)">${target.name}<br>${hint}</div>`;
     }
 
-    _paintCompass(proj, W, horizonY) {
+    _paintCompass(proj, W, H) {
       const ticks = [];
       for (let b = 0; b < 360; b += 15) {
         const p = proj(b, 0);
-        if (!p.front || p.x < -10 || p.x > W + 10) continue;
-        const x = p.x;
+        if (!p.front || p.x < -10 || p.x > W + 10 || p.y < -20 || p.y > H + 20) continue;
         const major = b % 45 === 0;
         const label = major ? Geo.compass8(b) : '';
         ticks.push(
-          `<div class="ar-tick${major ? ' major' : ''}" style="left:${x}px;top:${horizonY}px">` +
+          `<div class="ar-tick${major ? ' major' : ''}" style="left:${p.x.toFixed(1)}px;top:${p.y.toFixed(1)}px">` +
           `<i></i>${label ? `<b>${label}</b>` : ''}</div>`
         );
       }
@@ -924,6 +1022,9 @@
       const grp = global.Groups ? Groups.nameOf(t) : '';
       const meta = (grp ? `<div class="ro-line ro-meta">群組：${grp}` +
         (t.type === 'marker' && t.note ? `　${t.note}` : '') + '</div>' : '');
+      // 畫面矮（手機直拿、下方有面板）時，名稱、距離、方位、仰角上方 HUD 都有了，
+      // 再寫一次只會疊在畫面中央的標籤與刻度上；只留 HUD 沒有的資訊
+      if (this.root.clientHeight < 480) return los + `<div class="ro-line">${altTxt}${grp ? '　群組：' + grp : ''}</div>`;
       return `<div class="ro-name">${(t.type === 'marker' && t.icon ? t.icon + ' ' : '')}${t.name}</div>` +
         `<div class="ro-line">${altTxt}　距離：${Geo.fmtDistance(dist)}</div>` +
         `<div class="ro-line">方位：${Math.round(brg)}° ${Geo.compass8(brg)}　仰角：${elev.toFixed(1)}°</div>` +
@@ -950,8 +1051,10 @@
       if (!pts || !pts.length) { this.$skyline.innerHTML = ''; return; }
 
       // 取視野內（含左右緩衝）的點，依「相對視線的方位差」由左到右排好。
-      // 稜線仰角都不高，透視投影下 ±(半視野+15°) 一定涵蓋整個畫面寬。
-      const lim = this.hfov / 2 + 15;
+      // 抬頭或低頭時，畫面角落涵蓋的方位比水平視野寬（經線往天頂收攏），
+      // 手機歪著時則是對角線最寬，所以用半對角線視角再除以 cos(仰角)。
+      const halfDiag = Math.atan(Math.hypot(W, H) / 2 / proj.f) * 180 / Math.PI;
+      const lim = Math.min(95, halfDiag / Math.max(0.3, Math.cos(this.pitch * Math.PI / 180)) + 8);
       const vis = [];
       pts.forEach((p) => {
         if (p.elev == null) return;
@@ -964,10 +1067,10 @@
       if (vis.length < 2) { this.$skyline.innerHTML = ''; return; }
       const xy = (p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`;
 
-      // 山體：稜線 → 往下包到畫面底部，形成填滿的山塊
-      const bottom = H + 4;
-      const fill = vis.map(xy).join(' ') +
-        ` ${vis[vis.length - 1].x.toFixed(1)},${bottom} ${vis[0].x.toFixed(1)},${bottom}`;
+      // 山體：稜線 → 沿「畫面上的正下方」往外延伸到畫面外，形成填滿的山塊
+      const rr = this.roll * Math.PI / 180, far = 2 * (W + H);
+      const below = (p) => xy({ x: p.x + Math.sin(rr) * far, y: p.y + Math.cos(rr) * far });
+      const fill = `${vis.map(xy).join(' ')} ${below(vis[vis.length - 1])} ${below(vis[0])}`;
 
       // 稜線依距離上色（近 15km 暖色 → 遠 80km 冷色）。顏色分階，
       // 同色的相鄰線段併成一條折線 —— 720 個方位逐段畫的話每幀上百個元素。

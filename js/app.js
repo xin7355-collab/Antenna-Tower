@@ -449,8 +449,9 @@
       const tgtTop = Geo.targetTopAlt(target, state.settings.tgtAntenna);
       // 顯示/對準用光學等效地球半徑，跟 AR 標籤與山稜線一致（分析仍用 4/3）
       const elev = Geo.elevationAngle(obsAlt, tgtTop, dist, state.settings.withCurvature, Elevation.K_OPTICAL);
-      arView.lookAt(brg, Math.max(0, elev));
-      if (aimEl) aimEl.innerHTML =
+      const here = dist < Geo.SAME_PLACE_M;     // 就在腳下，沒有方向可對準
+      if (!here) arView.lookAt(brg, Math.max(0, elev));
+      if (aimEl) aimEl.innerHTML = here ? `📍 <b>${target.name}</b> 就在你的位置，沒有方向可以對準` :
         `🎯 <b>${target.name}</b>：AR 中往 <b>方位 ${Math.round(brg)}° ${Geo.compass8(brg)}</b>、` +
         `仰角 ${elev.toFixed(1)}° 看　·　距離 ${Geo.fmtDistance(dist)}`;
     } else if (aimEl) {
@@ -462,7 +463,7 @@
 
     const info = document.getElementById('los-status');
     // 目標與我幾乎重疊：距離趨近 0，路徑分析無意義（會算出 NaN），直接提示
-    if (Geo.distance(state.me, target) < 30) {
+    if (Geo.distance(state.me, target) < Geo.SAME_PLACE_M) {
       info.innerHTML = '<span class="warn">此目標幾乎就在我的位置上（距離趨近 0），無法做路徑分析。<br>' +
         '請用「移動」把它移到別處，或選其他目標。</span>';
       mapView.clearPath();
@@ -1336,7 +1337,6 @@
       if (mapView.follow) { mapView.setFollow(false); UI.toast('北朝上', '', 1800); return; }
       if (!arView.usingSensor) {
         await arView.enableSensor();
-        arView._syncControlState();
         if (!arView.usingSensor) return;   // 權限被拒，enableSensor 已提示原因
       }
       mapView.setFollow(true);
@@ -1409,8 +1409,9 @@
         : `<span class="warn">◐ 沿用的是舊版山體輪廓（較粗略，遠山會偏矮）。` +
           `請按「畫出輪廓」重算一次。</span>`;
     }
-    // 預設選第一個站臺展示
-    if (state.stations[0]) select(state.stations[0].id);
+    // 預設選第一個站臺展示；跳過就在自己位置上的（沒有方向可對準）
+    const first = state.stations.find((s) => Geo.distance(state.me, s) >= Geo.SAME_PLACE_M) || state.stations[0];
+    if (first) select(first.id);
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);

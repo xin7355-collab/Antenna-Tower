@@ -16,6 +16,7 @@ node test/geo.test.js         # 執行單元測試（無相依）
 - `js/parse.js` 匯入解析（JSON/CSV/GPX + 萬用座標）
 - `js/sky.js` 天文/星座/衛星　·　`js/sats.js` 多衛星追蹤（TLE+SGP4）
 - `js/groups.js` 地點群組　·　`js/ui.js` 對話框/提示
+- `js/attitude.js` 手機姿態（感測器事件 → 方位/仰角/傾斜）
 - `js/map.js` 地圖　·　`js/ar.js` AR 視角　·　`js/app.js` 主控
 - 數學或解析邏輯有變動時，請同步更新並執行 `test/geo.test.js`。
 
@@ -47,8 +48,21 @@ node test/geo.test.js         # 執行單元測試（無相依）
 - AR「顯示」的仰角（標籤/HUD/對準提示）用光學等效地球半徑
   `K_DISPLAY`（=`Elevation.K_OPTICAL`≈1.13），與山稜線一致；
   無線電分析（遮蔽/連結預算）仍用設定的 4/3，勿混用。
-- 羅盤給的是**磁北**，`_onOrient` 以 `settings.declination`（預設 -4.5，
-  台灣）換算真北後才用。
+- 手機朝向一律由 `Attitude.Tracker`（`js/attitude.js`）計算。**不要直接用
+  `webkitCompassHeading` 當鏡頭方位、也不要用 `beta - 90` 當仰角**：前者量的是
+  手機「頂端」的方位，抬頭時會反轉 180°；後者手機一歪就錯十幾度。做法是
+  α/β/γ 合成旋轉矩陣取鏡頭方向，羅盤只用來慢慢校正「北在哪」（`offset`）。
+- 羅盤讀數依姿勢分可信度（`compassRef` 的 level 2/1/0），後仰時的讀數不可拿來
+  改掉已校正的北方。`webkitCompassAccuracy` 為 -1 時讀數是假的 0，要忽略。
+- 平滑的是方向向量，不是角度（跨正北、近天頂才不會亂跳）。
+- 羅盤給的是**磁北**，由 `settings.declination`（預設 -4.5，台灣）換算真北。
+- `makeProjection` 的 `roll` 是手機左右歪的角度；AR 上任何「正下方」（引線、山體
+  填色、地平線）都要跟著 roll 轉。地圖方位用 `mapHeading`（平放時看畫面上方），
+  不是鏡頭方位。
+- 羅盤按鈕的狀態要在權限詢問**回應之後**才同步（`enableSensor` 的 finally），
+  不要用固定延遲。
+- 距離 < `Geo.SAME_PLACE_M` 的目標視為就在原地：沒有方位/仰角可言，不畫箭頭。
+- 方向箭頭只能放在 HUD 下緣與控制列上緣之間（`_arrowBand`），不可蓋住讀數。
 - 投影一律走 `makeProjection`（透視／針孔相機），**不要再用「角度線性對應像素」**：
   那會讓偏離中心的標籤與相機實景對不上。水平垂直同一比例尺，垂直視野由
   畫面長寬比推得（`proj.vfov`），沒有另外的縱向誇大。

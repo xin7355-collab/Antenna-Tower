@@ -1,7 +1,7 @@
 /*
  * geo.test.js — 無相依單元測試
  * 執行： node test/geo.test.js
- * 涵蓋 geo 數學、遮蔽/連結分析、Deygout、涵蓋多邊形、匯入解析。
+ * 涵蓋 geo 數學、遮蔽/連結分析、Deygout、涵蓋多邊形、匯入解析、手機姿態與羅盤。
  */
 'use strict';
 require('../js/geo.js');
@@ -11,8 +11,9 @@ require('../js/sky.js');
 require('../js/groups.js');
 globalThis.satellite = require('../vendor/satellite/satellite.min.js');
 require('../js/sats.js');
+require('../js/attitude.js');
 require('../js/ar.js');
-const { Geo, Elevation, Parse, Sky, Groups, Sats, ARView } = globalThis;
+const { Geo, Elevation, Parse, Sky, Groups, Sats, ARView, Attitude } = globalThis;
 
 let pass = 0, fail = 0;
 function ok(name, cond) {
@@ -667,6 +668,204 @@ async function runParseTests() {
     ok('橫拿 4:3 串流塞滿寬螢幕 → 約等於鏡頭長邊視角', approx(ARView.camDisplayHfov(640, 480, 844, 390, 68), 68, 0.5));
     ok('鏡頭視角 ⇄ 畫面視角可互推',
       approx(ARView.camLongFov(480, 640, W, H, ARView.camDisplayHfov(480, 640, W, H, 71)), 71, 1e-9));
+  }
+
+  console.log('ar — 手機歪著拿（roll）');
+  {
+    const P = ARView.makeProjection, W = 390, H = 700;
+    const a = P(117, 12, 40, W, H), b = P(117, 12, 40, W, H, 20);
+    const q = a(125, 18), r = b(125, 18), t = 20 * Math.PI / 180;
+    // 手機順時針歪 20°，影像就繞中心逆時針轉 20°
+    const x = q.x - W / 2, y = q.y - H / 2;
+    ok('歪 20° = 影像繞中心反轉 20°',
+      approx(r.x - W / 2, x * Math.cos(t) + y * Math.sin(t), 1e-6) && approx(r.y - H / 2, y * Math.cos(t) - x * Math.sin(t), 1e-6));
+    ok('歪著時畫面中心仍是正對的方向', approx(b(117, 12).x, W / 2, 1e-9) && approx(b(117, 12).y, H / 2, 1e-9));
+  }
+
+  console.log('attitude — 手機姿態與羅盤');
+  {
+    const RAD = Math.PI / 180, DECL = -4.5;
+    const { norm180, norm360 } = Attitude;
+    const near = (a, b, tol) => Math.abs(norm180(a - b)) <= tol;
+    // 模擬一支手機：鏡頭真北方位 az、仰角 p、歪 roll，直拿。drift = iOS 姿態的任意起始方位。
+    // 旋轉矩陣 → α/β/γ 照 WebKit WebCoreMotionManager.mm 的公式，與被測程式互相獨立。
+    const phone = (az, p, roll, drift) => {
+      const h = (az + drift) * RAD, e = p * RAD, r = roll * RAD;
+      const f = [Math.cos(e) * Math.sin(h), Math.cos(e) * Math.cos(h), Math.sin(e)];
+      const R0 = [Math.cos(h), -Math.sin(h), 0];
+      const U0 = [-Math.sin(h) * Math.sin(e), -Math.cos(h) * Math.sin(e), Math.cos(e)];
+      const X = R0.map((v, i) => v * Math.cos(r) - U0[i] * Math.sin(r));
+      const Y = U0.map((v, i) => v * Math.cos(r) + R0[i] * Math.sin(r));
+      const Z = f.map((v) => -v);
+      const R = [X[0], Y[0], Z[0], X[1], Y[1], Z[1], X[2], Y[2], Z[2]];
+      let zr, xr, yr;
+      if (Math.abs(R[8]) < 1e-9 && Math.abs(R[6]) < 1e-9) {        // 剛好垂直：萬向鎖，WebKit 有專門的分支
+        zr = Math.atan2(R[3], R[0]); xr = R[7] > 0 ? Math.PI / 2 : -Math.PI / 2; yr = 0;
+      } else if (R[8] > 0) { zr = Math.atan2(-R[1], R[4]); xr = Math.asin(R[7]); yr = Math.atan2(-R[6], R[8]); }
+      else { zr = Math.atan2(R[1], -R[4]); xr = -Math.asin(R[7]); xr += xr >= 0 ? -Math.PI : Math.PI; yr = Math.atan2(R[6], -R[8]); }
+      return { alpha: norm360(zr / RAD), beta: xr / RAD, gamma: yr / RAD };
+    };
+    // iOS 羅盤：磁北方位；後仰超過 20° 就前後顛倒（實機回報的行為）
+    const ios = (az, p, roll, o) => {
+      const c = Object.assign({ drift: 73, err: 0, acc: 10, flip: 20 }, o);
+      return Object.assign(phone(az, p, roll, c.drift), {
+        webkitCompassHeading: c.none ? 0 : norm360(az - DECL + c.err + (p > c.flip ? 180 : 0)),
+        webkitCompassAccuracy: c.none ? -1 : c.acc,
+      });
+    };
+    const run = (tk, t0, secs, fn, opt) => {          // 60Hz 餵事件，回傳最後結果
+      let out = null;
+      for (let i = 0, n = Math.round(secs * 60); i < n; i++) {
+        out = tk.update(fn(i / n, i), Object.assign({ now: t0 + i * 1000 / 60, screenAngle: 0, declination: DECL, heading: 0 }, opt));
+      }
+      return out;
+    };
+
+    // 1) 純姿態換算：各種姿勢都要能還原
+    let worstAz = 0, worstP = 0, worstR = 0;
+    [-55, -20, -3, 0, 3, 25, 49, 74.9, 85].forEach((p) => [0, 90, 200, 359].forEach((az) => [-30, 0, 12, 40].forEach((roll) => {
+      const e = phone(az, p, roll, 0);
+      const c = Attitude.cameraAxes(Attitude.deviceAxes(e.alpha, e.beta, e.gamma), 0);
+      const a = Attitude.toAngles(c.f, c.u);
+      worstAz = Math.max(worstAz, Math.abs(norm180(a.heading - az)));
+      worstP = Math.max(worstP, Math.abs(a.pitch - p));
+      worstR = Math.max(worstR, Math.abs(norm180(a.roll - roll)));
+    })));
+    ok('144 種姿勢都還原出正確方位/仰角/傾斜（<0.001°）', worstAz < 1e-3 && worstP < 1e-3 && worstR < 1e-3);
+    ok('歪著拿時 beta−90 不等於仰角（舊算法的錯）', Math.abs(phone(200, 40, 25, 0).beta - 90 - 40) > 3);
+
+    // 2) 平放看地圖：方位 = 畫面上方指的方向
+    const flat = Attitude.cameraAxes(Attitude.deviceAxes(360 - 130, 0, 0), 0);
+    ok('平放時地圖方位 = 手機頂端方位', near(Attitude.toAngles(flat.f, flat.u).mapHeading, 130, 1e-6));
+    const up = Attitude.cameraAxes(Attitude.deviceAxes(360 - 130, 80, 0), 0);
+    ok('立起來時地圖方位連續不跳', near(Attitude.toAngles(up.f, up.u).mapHeading, 130, 1e-6));
+
+    // 3) 橫拿：畫面上方是手機右側（window.orientation = 90）
+    {
+      const s = Attitude.deviceAxes(0, 0, -90);        // 手機頂端朝北、右側朝上 → 鏡頭朝東
+      const c = Attitude.cameraAxes(s, 90), a = Attitude.toAngles(c.f, c.u);
+      ok('橫拿時方位/傾斜正確', near(a.heading, 90, 1e-6) && Math.abs(a.pitch) < 1e-6 && Math.abs(a.roll) < 1e-6);
+      const ref = Attitude.compassRef(s);
+      ok('橫拿時羅盤參考的是手機頂端方位', ref && ref.level === 2 && near(ref.az, 0, 1e-6));
+    }
+
+    // 4) iOS：拿起手機 → 抬頭看高山/星星，羅盤讀數反轉 180° 也不能跟著轉
+    {
+      const tk = new Attitude.Tracker();
+      let o = run(tk, 0, 2, () => ios(262, -50, 0));
+      ok('平拿時方位正確（真北）', o.calibrated && near(o.heading, 262, 0.5));
+      let worst = 0;
+      o = run(tk, 2000, 2, (k) => ios(262, -50 + 125 * k, 0));
+      for (let i = 0; i < 1200; i++) {
+        o = tk.update(ios(262, 75, 0), { now: 4000 + i * 1000 / 60, declination: DECL });
+        if (i > 30) worst = Math.max(worst, Math.abs(norm180(o.heading - 262)));
+      }
+      ok('抬頭 75° 停 20 秒，方位不會反轉或漂走', worst < 1);
+      ok('抬頭時仰角正確', approx(o.pitch, 75, 0.1));
+      o = run(tk, 24000, 1, (k) => ios(262, 75 - 75 * k, 0));
+      o = run(tk, 25000, 1, () => ios(262, 0, 0));
+      ok('回到水平方位仍正確', near(o.heading, 262, 1));
+    }
+
+    // 5) 一開始就抬著頭（讀數是反的）→ 手機一放低就更正
+    {
+      const tk = new Attitude.Tracker();
+      run(tk, 0, 1, () => ios(100, 60, 0));
+      const o = run(tk, 1000, 1, () => ios(100, -30, 0));
+      ok('抬頭時開羅盤，放低後立刻更正', near(o.heading, 100, 1));
+    }
+
+    // 6) 羅盤無效（iOS 用 0 / 誤差 −1 表示）不可當成正北
+    {
+      const tk = new Attitude.Tracker();
+      let o = run(tk, 0, 1, () => ios(200, 0, 0, { none: true }), { heading: 315 });
+      ok('羅盤還沒好：標示未校正、從原本的方位接著轉', !o.calibrated && near(o.heading, 315, 0.5));
+      o = run(tk, 1000, 1, () => ios(200, 0, 0));
+      ok('羅盤好了就對到正確方位', o.calibrated && near(o.heading, 200, 1));
+      o = run(tk, 2000, 5, () => ios(200, 0, 0, { none: true }));
+      ok('中途失效：方位維持、標示羅盤不可靠', near(o.heading, 200, 1) && tk.poor);
+    }
+
+    // 7) 羅盤雜訊 ±8° 不該讓畫面抖
+    {
+      const tk = new Attitude.Tracker();
+      let seed = 7; const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647 - 0.5; };
+      run(tk, 0, 5, () => ios(50, 5, 0, { err: rnd() * 16 }));
+      let lo = 1e9, hi = -1e9;
+      for (let i = 0; i < 300; i++) {
+        const o = tk.update(ios(50, 5, 0, { err: rnd() * 16 }), { now: 5000 + i * 1000 / 60, declination: DECL });
+        lo = Math.min(lo, o.heading); hi = Math.max(hi, o.heading);
+      }
+      ok('羅盤抖 ±8° → 畫面抖動 <1°、平均仍正確', hi - lo < 1 && near((hi + lo) / 2, 50, 1.5));
+    }
+
+    // 8) 轉身：要跟得上，不可以被慢半拍的羅盤拖著
+    {
+      const tk = new Attitude.Tracker();
+      run(tk, 0, 3, () => ios(350, 0, 0));
+      let lag = 0;
+      for (let i = 0; i <= 60; i++) {
+        const az = 350 + 90 * i / 60, seen = 350 + 90 * Math.max(0, i - 18) / 60;   // 羅盤慢 0.3 秒
+        const o = tk.update(ios(az, 0, 0, { err: seen - az }), { now: 3000 + i * 1000 / 60, declination: DECL });
+        lag = Math.max(lag, Math.abs(norm180(o.heading - az)));
+      }
+      ok('1 秒轉 90°（跨過正北）畫面落後 <7°', lag < 7);
+      ok('轉完停下後對準', near(run(tk, 4020, 1, () => ios(80, 0, 0)).heading, 80, 1));
+    }
+
+    // 9) 剛離開鐵門旁：原本偏 40°，讀數恢復後幾秒內要回正
+    {
+      const tk = new Attitude.Tracker();
+      run(tk, 0, 4, () => ios(120, 0, 0, { err: 40 }));
+      ok('干擾解除後 4 秒內回正', near(run(tk, 4000, 4, () => ios(120, 0, 0)).heading, 120, 2));
+    }
+
+    // 9b) 平拿時受干擾、之後一直直立著：慢慢回正；手機一放低就立刻回正
+    {
+      const tk = new Attitude.Tracker();
+      run(tk, 0, 3, () => ios(120, -45, 0, { err: 30 }));
+      run(tk, 3000, 1, () => ios(120, 0, 0));
+      ok('直立時逐漸回正（60 秒內 <3°）', near(run(tk, 4000, 60, () => ios(120, 0, 0)).heading, 120, 3));
+      const t2 = new Attitude.Tracker();
+      run(t2, 0, 3, () => ios(120, -45, 0, { err: 30 }));
+      run(t2, 3000, 1, () => ios(120, 0, 0));
+      ok('放低 3 秒內回正', near(run(t2, 4000, 3, () => ios(120, -45, 0)).heading, 120, 2));
+    }
+
+    // 9c) 若 iOS 直立時仍回報「頂端的水平方位」：歪 5° 讀數就差 27°，畫面不可跟著跑
+    {
+      const tk = new Attitude.Tracker(), top = (p, r) =>
+        Math.atan2(-Math.sin(r * RAD), -Math.sin(p * RAD) * Math.cos(r * RAD)) / RAD;
+      ok('歪 5° 時頂端方位差超過 25°（前提）', Math.abs(top(-10, 5)) > 25);
+      run(tk, 0, 2, () => ios(120, -45, 0));
+      let worst = 0;
+      for (let i = 0; i < 1200; i++) {               // 20 秒，手自然左右晃 ±5°
+        const roll = 5 * Math.sin(i / 60);
+        const o = tk.update(ios(120, -10, roll, { err: top(-10, roll) }), { now: 2000 + i * 1000 / 60, declination: DECL });
+        worst = Math.max(worst, Math.abs(norm180(o.heading - 120)));
+      }
+      ok('直立手晃 ±5°，方位誤差 <6°', worst < 6);
+    }
+
+    // 10) 手機歪著、慢慢左右轉，方位與傾斜都要對
+    {
+      const tk = new Attitude.Tracker();
+      run(tk, 0, 2, () => ios(150, -20, 0));
+      const o = run(tk, 2000, 2, () => ios(150, 10, 25));
+      ok('歪 25° 時方位/仰角/傾斜仍正確', near(o.heading, 150, 1) && approx(o.pitch, 10, 0.2) && approx(o.roll, 25, 0.2));
+    }
+
+    // 11) Android 絕對方位、無羅盤、空事件
+    {
+      const tk = new Attitude.Tracker();
+      const o = run(tk, 0, 2, () => phone(210 - DECL, 30, 0, 0), { absolute: true });
+      ok('Android 絕對方位直接可用', o.calibrated && near(o.heading, 210, 0.5) && approx(o.pitch, 30, 0.1));
+      ok('空事件回傳 null', new Attitude.Tracker().update({ alpha: null, beta: null, gamma: null }, { now: 0 }) === null);
+      const t2 = run(new Attitude.Tracker(), 0, 1, () => ({ alpha: null, beta: 100, gamma: 0 }), { heading: 77 });
+      ok('只有傾斜資料：仰角可用、方位不動', !t2.calibrated && approx(t2.pitch, 10, 0.1) && near(t2.heading, 77, 0.5));
+      const t3 = run(new Attitude.Tracker(), 0, 1, () => ({ alpha: null, beta: 90, gamma: 0, webkitCompassHeading: 45, webkitCompassAccuracy: 10 }));
+      ok('有羅盤但沒有 alpha：直接用羅盤', t3.calibrated && near(t3.heading, 45 + DECL, 0.5));
+    }
   }
 
   console.log('sats — 多衛星追蹤（TLE + SGP4）');

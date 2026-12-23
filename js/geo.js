@@ -198,8 +198,11 @@
     return `${Math.round(m / 1000)} km`;
   }
 
+  // 距離小於這個值就當成「同一個地方」：方位、仰角、路徑分析都沒有意義
+  const SAME_PLACE_M = 30;
+
   global.Geo = {
-    R_EARTH, C_LIGHT, K_DEFAULT,
+    R_EARTH, C_LIGHT, K_DEFAULT, SAME_PLACE_M,
     toRad, toDeg,
     distance, bearing, compass8, compass16,
     destination, samplePath,
