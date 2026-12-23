@@ -30,33 +30,27 @@
       `<i class="me-dot"></i></div>`;
   }
 
-  function iconHtml(entity, selected) {
-    const cls = `mk mk-${entity.type}${selected ? ' mk-sel' : ''}${entity.custom ? ' mk-custom' : ''}`;
-    const ico = (entity.type === 'marker' && entity.icon) ? entity.icon : (ICONS[entity.type] || '•');
-    const gc = (global.Groups && entity.type !== 'me') ? Groups.colorOf(entity) : null;
-    const style = gc ? ` style="--gc:${gc}"` : '';
-    return `<div class="${cls}"${style}><span class="mk-ico">${ico}</span>` +
-      `<span class="mk-lbl">${entity.name}</span></div>`;
-  }
+  /** 名稱、圖示可能是別人檔案裡的，寫進 HTML 前一律跳脫 */
+  const esc = (s) => (global.UI && UI.esc ? UI.esc(s) : String(s == null ? '' : s));
 
-  function divIcon(L, entity, selected) {
-    if (entity.type === 'me') {
-      return L.divIcon({ className: 'mk-wrap', html: meIconHtml(), iconSize: null, iconAnchor: [0, 0] });
-    }
+  function iconHtml(entity, selected) {
     const cls = `mk mk-${entity.type}${selected ? ' mk-sel' : ''}${entity.custom ? ' mk-custom' : ''}`;
     // 自訂標註可自選圖示；其餘依 type 用固定圖示
     const ico = (entity.type === 'marker' && entity.icon) ? entity.icon : (ICONS[entity.type] || '•');
-    // 群組色以標籤左側色條呈現（「我的位置」不分群組）
-    const gc = (global.Groups && entity.type !== 'me') ? Groups.colorOf(entity) : null;
-    const style = gc ? ` style="--gc:${gc}"` : '';
-    return L.divIcon({
-      className: 'mk-wrap',
-      html: `<div class="${cls}"${style}><span class="mk-ico">${ico}</span>` +
-            `<span class="mk-lbl">${entity.name}</span></div>`,
-      iconSize: null,
-      iconAnchor: [0, 0],
-    });
+    // 群組色以標籤左側色條呈現
+    const style = global.Groups ? ` style="--gc:${Groups.colorOf(entity)}"` : '';
+    return `<div class="${cls}"${style}><span class="mk-ico">${esc(ico)}</span>` +
+      `<span class="mk-lbl">${esc(entity.name)}</span></div>`;
   }
+
+  // 定位點是圖示的正中央（見 css 的 .mk），名稱往右延伸
+  const divIcon = (L, html) => L.divIcon({ className: 'mk-wrap', html, iconSize: null, iconAnchor: [0, 0] });
+
+  /** 標籤擠在一起時誰優先：選取的 > 自己新增的 > 站臺 > 標註 > 山峰 */
+  const rankOf = (ent, selected) => (selected ? 5 : ent.type === 'station' ? (ent.custom ? 4 : 3) : ent.type === 'marker' ? 2 : 1);
+
+  /** 標籤寬度估計（px，11px 字）：不實際量測，免得每次重排都要瀏覽器重算版面 */
+  const lblWidth = (name) => [...String(name)].reduce((w, c) => w + (c.codePointAt(0) > 0x2e7f ? 11 : 6.5), 12);
 
   class MapView {
     constructor(elId, handlers = {}, opts = {}) {
@@ -97,6 +91,7 @@
         tapTimer = setTimeout(() => { if (this.h.onMapTap) this.h.onMapTap(p.lat, p.lng); }, 260);
       });
       this.map.on('dblclick', () => clearTimeout(tapTimer));
+      this.map.on('zoomend', () => this._declutter());
       window.addEventListener('resize', () => { if (this.follow) this._layoutRotated(); });
     }
 
@@ -133,6 +128,10 @@
       this.$view.appendChild(pick);
       this.$pick = pick;
       this.$pickInfo = pick.querySelector('.mp-info');
+      const cov = document.createElement('button');
+      cov.className = 'map-cov';
+      this.$view.appendChild(cov);
+      this.$cov = cov;
 
       this.$compass = ov.querySelector('.map-compass');
       this.$needle = ov.querySelector('.needle');
@@ -142,6 +141,7 @@
       tap(ov.querySelector('.map-zin'), () => this.map.zoomIn());
       tap(ov.querySelector('.map-zout'), () => this.map.zoomOut());
       tap(pick.querySelector('.mp-x'), () => this.hidePick());
+      tap(cov, () => { if (this.h.onViewshedClear) this.h.onViewshedClear(); });
       pick.querySelectorAll('[data-k]').forEach((b) => tap(b, () => {
         const p = this._pick;
         if (!p) return;
@@ -247,6 +247,9 @@
         this.$el.style.transform = `rotate(${-h}deg)`;
         this.$el.style.setProperty('--mk-rot', `${h}deg`);   // 標籤反轉回正立
       }
+      // 標籤保持正立、圖示跟著地圖轉，彼此的相對位置會變：轉了一段才重排，不必每一幀都算
+      const rot = this.follow && h != null ? h : 0;
+      if (Math.abs(((rot - (this._lblRot || 0) + 540) % 360) - 180) > 10) this._declutter();
       // 指北針：指向畫面上的「北」
       if (this.$needle) {
         const r = this.follow && h != null ? -h : 0;
@@ -313,6 +316,49 @@
       this.targetLine = L.layerGroup([line, ring]).addTo(this.map);
     }
 
+    /**
+     * 標籤互相蓋住時只留重要的（見 rankOf），其餘先收起來、只留圖示；放大就會出現。
+     * 山峰和站臺常擠在一起，全部畫出來誰都看不清楚。
+     */
+    _declutter() {
+      const rot = this.follow && this.heading != null ? this.heading : 0;
+      this._lblRot = rot;
+      const c = Math.cos(-rot * Math.PI / 180), s = Math.sin(-rot * Math.PI / 180);
+      const hit = (a, b) => a.l < b.r && a.r > b.l && a.t < b.b && a.b > b.t;
+      const boxes = (m) => {
+        const p = this.map.latLngToLayerPoint(m.getLatLng());
+        const x = p.x * c - p.y * s, y = p.x * s + p.y * c;
+        return { m, ico: { l: x - 11, r: x + 11, t: y - 11, b: y + 11 }, lbl: { l: x + 13, r: x + 15 + (m._w || 0), t: y - 10, b: y + 10 } };
+      };
+      const all = [...this.markers.values()].filter((m) => m._rank).sort((a, b) => b._rank - a._rank).map(boxes);
+      const me = this.markers.get('me'), dot = me && boxes(me).ico;     // 我的藍點永遠在最上層
+      const shown = [];
+      all.forEach((o) => {
+        // 重要的疊在上面，所以只會被同級以上的圖示壓到
+        const show = o.m._rank === 5 || (!(dot && hit(dot, o.lbl)) && !shown.some((q) => hit(q, o.lbl)) &&
+          !all.some((q) => q !== o && q.m._rank >= o.m._rank && hit(q.ico, o.lbl)));
+        if (show) shown.push(o.lbl);
+        const el = o.m.getElement();
+        if (el && el.firstChild) el.firstChild.classList.toggle('mk-nolbl', !show);
+      });
+    }
+
+    /**
+     * 圖示的可點範圍比圖示大（手指才點得到），擠在一起時會互相重疊，
+     * 所以點到圖示時選離手指最近的那一個；直接點名稱就是那一個。
+     */
+    _tapped(id, e) {
+      const oe = e.originalEvent, t = oe && oe.target;
+      if (!t || !t.closest || t.closest('.mk-lbl') || oe.clientX == null) return id;
+      const at = this.map.mouseEventToContainerPoint(oe);      // e.containerPoint 是圖示自己的位置，不是手指的
+      let best = id, bd = Infinity;
+      for (const [k, m] of this.markers) {
+        const d = m._rank ? this.map.latLngToContainerPoint(m.getLatLng()).distanceTo(at) : Infinity;
+        if (d < bd) { bd = d; best = k; }
+      }
+      return best;
+    }
+
     render(state) {
       const L = this.L;
       const hidden = (state.settings && state.settings.hiddenGroups) || [];
@@ -321,31 +367,34 @@
       const seen = new Set();
 
       this._me = state.me;
+      let moved = false;
       all.forEach((ent) => {
         seen.add(ent.id);
-        const selected = ent.id === state.selectedId;
-        const html = ent.type === 'me' ? 'me' : iconHtml(ent, selected);
+        const isMe = ent.type === 'me', selected = ent.id === state.selectedId;
+        const html = isMe ? meIconHtml() : iconHtml(ent, selected), at = [ent.lat, ent.lng];
         let m = this.markers.get(ent.id);
         if (!m) {
           // 不可拖曳：避免在地圖上滑動時誤拖站臺。移動位置請用定位/貼上座標/編輯移動。
-          m = L.marker([ent.lat, ent.lng], {
-            icon: divIcon(L, ent, selected),
-            draggable: false,
-            zIndexOffset: ent.type === 'me' ? 1000 : 0,
-          }).addTo(this.map);
-          m._html = html;
-          if (ent.type !== 'me') {
+          m = L.marker(at, { icon: divIcon(L, html), draggable: false, zIndexOffset: isMe ? 1000 : 0 }).addTo(this.map);
+          if (!isMe) {
             m.on('click', (e) => {
               L.DomEvent.stopPropagation(e);
-              if (this.h.onSelect) this.h.onSelect(ent.id);
+              if (this.h.onSelect) this.h.onSelect(this._tapped(ent.id, e));
             });
           }
           this.markers.set(ent.id, m);
-          if (ent.type === 'me') this._applyHeading();
+          if (isMe) this._applyHeading();
+          moved = true;
         } else {
-          m.setLatLng([ent.lat, ent.lng]);
+          if (!m.getLatLng().equals(at)) { m.setLatLng(at); moved = true; }
           // 內容沒變就不換 icon：換 icon 會重建元素，手指按著時點擊會失效
-          if (m._html !== html) { m.setIcon(divIcon(L, ent, selected)); m._html = html; }
+          if (m._html !== html) { m.setIcon(divIcon(L, html)); moved = true; }
+        }
+        m._html = html;
+        if (!isMe) {
+          m._w = lblWidth(ent.name);
+          m._rank = rankOf(ent, selected);
+          m.setZIndexOffset(m._rank * 150);     // 重要的疊在上面，名稱才不會被別的圖示蓋住
         }
       });
       if (this.follow && this._me) {
@@ -357,8 +406,9 @@
 
       // 移除已不存在的 marker
       for (const [id, m] of this.markers) {
-        if (!seen.has(id)) { this.map.removeLayer(m); this.markers.delete(id); }
+        if (!seen.has(id)) { this.map.removeLayer(m); this.markers.delete(id); moved = true; }
       }
+      if (moved) this._declutter();
     }
 
     /**
@@ -374,10 +424,10 @@
       const base = L.polyline(latlngs, { color: '#2f6fff', weight: 3, opacity: 0.9 });
       const layers = [base];
 
-      // 被地形擋住的路段（clearance<0）染紅
+      // 被地形擋住的路段染紅（判定在 Elevation.analyzePath，這裡不另外算）
       let run = [];
       analysis.samples.forEach((s, i) => {
-        if (s.clearance < 0) {
+        if (s.blocked) {
           run.push([profile[i].lat, profile[i].lng]);
         } else if (run.length) {
           layers.push(L.polyline(run, { color: '#e23b3b', weight: 6, opacity: 0.95 }));
@@ -392,24 +442,33 @@
 
     /** 地圖還沒有實際尺寸時（分頁隱藏中）先記下來，顯示後再套用。 */
     _fitOrDefer(bounds) {
-      if (this.map.getSize().x > 0) this.map.fitBounds(bounds);
-      else this._pendingFit = bounds;
+      if (!(this.map.getSize().x > 0)) { this._pendingFit = bounds; return; }
+      const me = this._me;
+      if (!this.follow || !me) { this.map.fitBounds(bounds); return; }
+      // 方向跟隨時地圖固定以我為中心，只調整縮放：不管轉到哪個方向，目標都要在看得到的範圍內
+      const L = this.L, b = L.latLngBounds([[me.lat, me.lng]]);
+      [bounds.getNorthEast(), bounds.getSouthWest()].forEach((p) => {
+        b.extend(p); b.extend([2 * me.lat - p.lat, 2 * me.lng - p.lng]);
+      });
+      const pad = this.map.getSize().x - Math.min(this.$view.clientWidth, this.$view.clientHeight);
+      this.map.setView([me.lat, me.lng], this.map.getBoundsZoom(b, false, L.point(pad, pad)), { animate: false });
     }
 
     /**
-     * 分頁切到地圖時呼叫：重算尺寸，並在「第一次顯示」時定位到我的位置。
-     * 之後再進來就沿用使用者目前的視野，不會把他拉走。
+     * 分頁切到地圖時呼叫：重算尺寸。切過來之前使用者選了目標就看那條路徑，
+     * 否則「第一次顯示」定位到我的位置；之後再進來沿用目前的視野，不會把他拉走。
      */
     onShown(me) {
       this.map.invalidateSize();
-      if (this._needsInitialView) {
-        this._needsInitialView = false;
-        this._pendingFit = null;      // 初次進來以「我的位置」為準
-        if (me) this.map.setView([me.lat, me.lng], this.initialZoom);
-        return;
-      }
-      if (this._pendingFit) { this.map.fitBounds(this._pendingFit); this._pendingFit = null; }
+      const first = this._needsInitialView, fit = this._pendingFit;
+      this._needsInitialView = false; this._pendingFit = null;
+      if (fit) this._fitOrDefer(fit);
+      else if (first && me) this.map.setView([me.lat, me.lng], this.initialZoom);
+      this._declutter();
     }
+
+    /** 記著「打開地圖要看那條路徑」的約定作廢（換了目標、或我的位置變了） */
+    cancelFit() { this._pendingFit = null; }
 
     clearPath() {
       if (this.pathLayer) { this.map.removeLayer(this.pathLayer); this.pathLayer = null; }
@@ -447,30 +506,29 @@
       const L = this.L;
       (sats || []).forEach((s) => {
         const html = `<div class="mk mk-sat"><span class="mk-ico">🛰</span>` +
-          `<span class="mk-lbl">${s.name}${s.alt >= 0 ? '（地平線上）' : ''}</span></div>`;
-        const icon = L.divIcon({ className: 'mk-wrap', html, iconAnchor: [0, 0] });
+          `<span class="mk-lbl">${esc(s.name)}${s.alt >= 0 ? '（地平線上）' : ''}</span></div>`;
         let m = this.satMarkers.get(s.id);
         if (!m) {
-          m = L.marker([s.lat, s.lng], { icon, interactive: false }).addTo(this.map);
+          m = L.marker([s.lat, s.lng], { icon: divIcon(L, html), interactive: false }).addTo(this.map);
           this.satMarkers.set(s.id, m);
         } else {
           m.setLatLng([s.lat, s.lng]);
-          m.setIcon(icon);
+          if (m._html !== html) m.setIcon(divIcon(L, html));   // 每秒都會來一次，沒變就不重建
         }
+        m._html = html;
       });
-    }
-
-    /** 相容舊介面：單顆（ISS）。 */
-    setSatellite(pos) {
-      this.setSatellites(pos ? [{ id: 'iss', name: pos.name || 'ISS', lat: pos.lat, lng: pos.lng, alt: pos.alt }] : []);
     }
 
     /**
      * 顯示地形感知涵蓋多邊形。latlngs = [[lat,lng],...]；傳 null 即清除。
+     * name：哪個站臺的，寫在左下角的清除鈕上（按了呼叫 onViewshedClear）。
      */
-    setViewshed(latlngs, color = '#f5b942') {
+    setViewshed(latlngs, name = '') {
+      const color = '#f5b942';
       if (this.viewshedLayer) { this.map.removeLayer(this.viewshedLayer); this.viewshedLayer = null; }
+      this.$cov.classList.toggle('on', !!latlngs && latlngs.length >= 3);
       if (!latlngs || latlngs.length < 3) return;
+      this.$cov.textContent = `✕ 清除「${name}」的地形涵蓋（粗估）`;
       const L = this.L;
       this.viewshedLayer = L.polygon(latlngs, {
         color, weight: 2, fillColor: color, fillOpacity: 0.18, dashArray: '4 3',
@@ -479,6 +537,7 @@
     }
 
     focus(ent) {
+      this.cancelFit();
       this.map.panTo([ent.lat, ent.lng]);
     }
   }

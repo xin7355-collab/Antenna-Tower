@@ -80,7 +80,7 @@
     const el = d.getElementById('app-version');
     if (el) el.textContent = isStamped(build) ? `版本 ${build}（${global.APP_BUILD_TIME}）` : '版本 本機預覽';
     const btn = d.getElementById('btn-update');
-    if (btn) btn.onclick = () => check(true);
+    if (btn) { if (global.UI && UI.bindTap) UI.bindTap(btn, () => check(true)); else btn.onclick = () => check(true); }
 
     if (/[?&]u=/.test(location.search)) {      // 剛更新完：網址還原、告知
       try { history.replaceState(null, '', location.pathname); } catch (_) { /* 無妨 */ }

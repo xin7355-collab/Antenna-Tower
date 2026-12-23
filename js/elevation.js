@@ -14,11 +14,24 @@
 
   const Geo = global.Geo;
   const API = 'https://api.open-meteo.com/v1/elevation';
-  const cache = new Map(); // key: "lat,lng"(4dp) -> elevation(m)
+  // key: "lat,lng"(4dp) -> { v: 海拔(m), z: 用哪個縮放層級查的 }。要記層級：遠距離用的粗圖磚
+  // 會把山頂削平（玉山在 z10 少 86 m），不可以拿去當成那個地點的海拔。
+  const cache = new Map();
+  const OM_ZOOM = 11;                  // open-meteo 是 90 m 資料，約等於 z11
 
   const keyOf = (p) => `${p.lat.toFixed(4)},${p.lng.toFixed(4)}`;
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  /**
+   * 連線加上時限。山上訊號很弱時，連線會卡住一分鐘以上才回報失敗，畫面就一直停在「取得中」。
+   * use(res) 讀內容的時間也算在內。
+   */
+  async function fetchWithin(ms, url, use) {
+    const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), ms);
+    try { return await use(await fetch(url, { signal: ctl.signal })); }
+    finally { clearTimeout(timer); }
+  }
 
   // ---- DEM 地形圖磚（主要高程來源）---------------------------------------
   // AWS Open Data 的 Terrarium 地形圖磚：靜態 PNG、無速率限制、CORS 開放。
@@ -176,9 +189,11 @@
     let p = demTiles.get(key);
     if (p) { demTiles.delete(key); demTiles.set(key, p); return p; }   // LRU：移到最新
     p = (async () => {
-      const res = await fetch(DEM_URL(z, x, y));
-      if (!res.ok) throw new Error('DEM ' + res.status);
-      const t = await decodeTerrariumPng(await res.arrayBuffer());
+      const buf = await fetchWithin(20000, DEM_URL(z, x, y), (res) => {
+        if (!res.ok) throw new Error('DEM ' + res.status);
+        return res.arrayBuffer();
+      });
+      const t = await decodeTerrariumPng(buf);
       return despikeTile(t, demPixelM(tileCenterLat(z, y), z));
     })();
     p.catch(() => demTiles.delete(key));   // 失敗的不要留著，下次可重試
@@ -244,12 +259,14 @@
       if (gap > 0) await sleep(gap);
       lastReqAt = Date.now();
 
-      let res = null, netErr = null;
-      try { res = await fetch(url); } catch (e) { netErr = e; }
+      let res = null, netErr = null, json = null;
+      try {
+        json = await fetchWithin(20000, url, (r) => { res = r; return r.ok ? r.json() : null; });
+      } catch (e) { netErr = e; }
 
-      if (res && res.ok) return res.json();
+      if (json) return json;
 
-      const status = res ? res.status : 0;
+      const status = res && !netErr ? res.status : 0;
       const retriable = netErr || status === 429 || status >= 500;
       if (retriable && attempt < maxRetry) {
         // 伺服器有給 Retry-After 就聽它的，否則指數退避
@@ -262,8 +279,8 @@
       }
       if (netErr) throw new Error('連不上地形服務（沒有網路，或服務沒回應）');   // 瀏覽器給的是英文的 Load failed
       throw new Error(status === 429
-        ? '高程服務請求過於頻繁（429），重試多次仍被限流；請等一分鐘再試'
-        : `Elevation API ${status}`);
+        ? '地形服務忙碌中（429），重試多次仍沒有回應，請等一分鐘再試'
+        : `地形服務沒有回應（${status}）`);
     }
   }
 
@@ -273,10 +290,12 @@
    */
   async function fetchElevations(points, opts = {}) {
     const out = new Array(points.length).fill(null);
+    const useDem = demSupported() && opts.dem !== false;
+    const z = useDem && points.length ? opts.zoom || pickZoom(points, opts) : 0;   // 這次需要的解析度
     let need = [];
     points.forEach((p, i) => {
-      const k = keyOf(p);
-      if (cache.has(k)) out[i] = cache.get(k);
+      const k = keyOf(p), c = cache.get(k);
+      if (c && c.z >= z) out[i] = c.v;
       else need.push({ i, p, k });
     });
     const CHUNK = 100;
@@ -284,17 +303,17 @@
     if (onProgress) onProgress(points.length - need.length, points.length);
 
     // 1) DEM 圖磚（主要來源）
-    if (need.length && demSupported() && opts.dem !== false) {
+    if (need.length && useDem) {
       const base = points.length - need.length;
       try {
         const vals = await demElevations(need.map((x) => x.p), {
-          maxTiles: opts.maxTiles, zMax: opts.zMax, zMin: opts.zMin,
+          zoom: z,
           onTile: onProgress ? (d, n) => onProgress(base + Math.round((need.length * d) / n), points.length) : null,
         });
         need = need.filter((x, j) => {
           const v = vals[j];
           if (v == null || !isFinite(v)) return true;
-          cache.set(x.k, v);
+          cache.set(x.k, { v, z });
           out[x.i] = v;
           return false;
         });
@@ -315,7 +334,7 @@
         slice.forEach((x, j) => {
           const e = arr[j];
           if (typeof e === 'number') {
-            cache.set(x.k, e);
+            cache.set(x.k, { v: e, z: OM_ZOOM });
             out[x.i] = e;
           }
         });
@@ -337,20 +356,37 @@
     return e;
   }
 
+  const PROFILE_MAX = 1500;
+
   /**
-   * 建立地形剖面：沿 a→b 取樣 n 段，回傳
+   * 建立地形剖面：沿 a→b 取樣，回傳
    *   [{ lat, lng, dist(m from a), ground(m) }]
+   *
+   * 有圖磚時約每個像素取一點（最多 PROFILE_MAX 點）：圖磚反正都抓下來了，取稀反而會漏掉
+   * 夾在兩點之間的稜線。拿 31 條台灣路徑比對，固定 96 點有 4 條判斷錯，例如
+   * 合歡山→五分山，29.5 km 處的稜線被低估 196 m，明明擋住卻顯示可通。
+   * samples 只用在圖磚抓不到、退回 open-meteo 時（每 100 點一個請求，多了會被限流）。
    */
   async function buildProfile(a, b, samples = 96, opts = {}) {
-    const pts = Geo.samplePath(a, b, samples);
     const total = Geo.distance(a, b);
-    const grounds = await fetchElevations(pts, opts);
-    return pts.map((p, i) => ({
-      lat: p.lat,
-      lng: p.lng,
-      dist: p.frac * total,
-      ground: grounds[i],
-    }));
+    const wrap = (pts, g) => pts.map((p, i) => ({ lat: p.lat, lng: p.lng, dist: p.frac * total, ground: g[i] }));
+    const pts = Geo.samplePath(a, b, samples);
+    if (demSupported() && opts.dem !== false) {
+      const z = pickZoom(pts, opts);
+      const n = Math.min(PROFILE_MAX, Math.ceil(total / demPixelM((a.lat + b.lat) / 2, z)));
+      if (n > samples) {
+        const dense = Geo.samplePath(a, b, n), t0 = Date.now();
+        const g = await demElevations(dense, { zoom: z });
+        const need = g.some((v) => v == null) ? pts.map((_, i) => Math.round((i * n) / samples)) : null;
+        if (!need) return wrap(dense, g);
+        // 有圖磚沒抓到：退回稀疏取樣，抓到的照用，只補缺的。剛才要是卡到逾時，就別再等同一批圖磚一次
+        const miss = need.filter((j) => g[j] == null);
+        const fill = await fetchElevations(miss.map((j) => dense[j]), { ...opts, zoom: z, dem: Date.now() - t0 < 8000 });
+        miss.forEach((j, i) => { g[j] = fill[i]; });
+        return wrap(need.map((j) => dense[j]), need.map((j) => g[j]));
+      }
+    }
+    return wrap(pts, await fetchElevations(pts, opts));
   }
 
   /**
@@ -367,6 +403,10 @@
     const dist = profile.map((p) => p.dist);
     const grd = profile.map((p) => p.ground);
     if (grd.some((g) => g == null)) return 0; // 高程不足，無法計算
+    // 離端點或主邊太近的點不能當成另一道刀刃：那是同一座山的山頂，重複計算會灌水。
+    // 路徑兩端還要讓出 END_SKIP_M，跟 analyzePath 一致，否則會一邊說「淨空」一邊扣繞射損耗
+    const last = profile.length - 1, total = dist[last] - dist[0];
+    const gap = (total / 96) * 0.99, endGap = Math.max(gap, Math.min(END_SKIP_M, total * 0.05));
 
     // maxDepth=1 → 主邊 + 兩側各一子邊 = 最多 3 道刀刃（Deygout 慣例上限）。
     // 不設上限會在平滑的地球曲率剖面上遞迴出大量假邊、嚴重高估損耗。
@@ -378,6 +418,7 @@
       for (let m = a + 1; m < b; m++) {
         const d1 = dist[m] - dist[a];
         const d2 = dist[b] - dist[m];
+        if (d1 < (a === 0 ? endGap : gap) || d2 < (b === last ? endGap : gap)) continue;
         const bulge = Geo.earthBulge(d1, d2, k);
         const los = hA + ((hB - hA) * d1) / D;
         const clr = los - (grd[m] + bulge);
@@ -393,31 +434,40 @@
         + recurse(a, mBest, hA, grd[mBest], depth - 1)
         + recurse(mBest, b, grd[mBest], hB, depth - 1);
     }
-    return recurse(0, profile.length - 1, h1, h2, maxDepth);
+    return recurse(0, last, h1, h2, maxDepth);
   }
+
+  // 端點 150 m 內的地形不判斷遮擋：山頂在地形資料裡會被削平、座標差一點就落在坡上，
+  // 這個距離內的高低差是資料誤差，不是山。
+  const END_SKIP_M = 150;
 
   /**
    * 視線/無線電路徑遮蔽分析。
    *
+   * 兩端附近的處理：天線離地只有幾公尺，緊鄰的地面一定「淨空不足」。逐點取樣後若照算，
+   * 每條路徑都會變成「繞」，所以離端點 D/96 以內的點，只有真的高過視線時才算數。
+   *
    * @param profile   buildProfile() 的輸出（含端點）
    * @param opts.obsAntenna  觀測端天線離地高 (m)
    * @param opts.tgtAntenna  目標端天線離地高 (m)
-   * @param opts.tgtTopAlt   目標端「真實高度」絕對海拔 (m)；有給則覆蓋 tgtAntenna
+   * @param opts.obsTopAlt   觀測端天線頂的絕對海拔 (m)；有給則覆蓋 地形+obsAntenna
+   * @param opts.tgtTopAlt   目標端頂部的絕對海拔 (m)；有給則覆蓋 地形+tgtAntenna
    * @param opts.freqMHz     頻率 (MHz)，用於菲涅耳區；預設 145 (2m 業餘)
    * @param opts.k           等效地球半徑係數，預設 4/3
    *
    * @returns {
    *   clear: boolean,          // 第一菲涅耳區 60% 是否淨空
    *   losClear: boolean,       // 純幾何視線是否通（不看菲涅耳）
-   *   worst: {dist, clearance, ratio, ground, los, name},
-   *   obstructions: [...],     // 所有 clearance<0 的地形點
-   *   samples: [{dist, ground, los, bulge, clearance, fresnel, ratio}]
+   *   worst: {dist, clearance, ratio, ground, los},   // 最緊要處：菲涅耳淨空比最小的點
+   *   obstructions: [...],     // 擋住視線的地形點
+   *   samples: [{dist, ground, los, bulge, clearance, fresnel, ratio, blocked}]
    * }
    */
   function analyzePath(profile, opts = {}) {
     const {
       obsAntenna = 3,
       tgtAntenna = 3,
+      obsTopAlt = null,
       tgtTopAlt = null,
       freqMHz = 145,
       k = Geo.K_DEFAULT,
@@ -427,15 +477,15 @@
     const last = profile[profile.length - 1];
     const D = last.dist;
 
-    // 端點「天線頂」海拔；目標端若指定真實高度則直接採用（覆蓋天線推算）
-    const h1 = (first.ground ?? 0) + obsAntenna;
-    const h2 = (tgtTopAlt != null && isFinite(tgtTopAlt))
-      ? Number(tgtTopAlt)
-      : (last.ground ?? 0) + tgtAntenna;
+    // 端點「天線頂」海拔：知道真正的高度就用它，否則用地形推算（山頂會偏低）
+    const topOf = (abs, end, ant) => (abs != null && isFinite(abs) ? Number(abs) : (end.ground ?? 0) + ant);
+    const h1 = topOf(obsTopAlt, first, obsAntenna);
+    const h2 = topOf(tgtTopAlt, last, tgtAntenna);
 
-    let worst = null;       // 淨空最小處
-    let maxV = -Infinity;   // 繞射參數最大處（損耗最大）
+    let worst = null;       // 最緊要處：淨空比最小 = 繞射參數最大 = 損耗最大
     const obstructions = [];
+    const skip = Math.min(END_SKIP_M, D * 0.05);
+    const near = Math.max(skip, (D / 96) * 0.99);
     const samples = profile.map((p) => {
       const d1 = p.dist;
       const d2 = D - d1;
@@ -449,18 +499,17 @@
       const ratio = fresnel > 0 ? clearance / fresnel : Infinity; // 淨空比
       const v = Geo.diffractionV(clearance, fresnel);
       const s = { dist: d1, ground: p.ground, los, bulge, clearance, fresnel, ratio, v, lat: p.lat, lng: p.lng };
-      // 端點本身不列入遮蔽判斷
-      const isEnd = p === first || p === last;
-      if (!isEnd) {
-        if (clearance < 0) obstructions.push(s);
-        if (!worst || clearance < worst.clearance) worst = s;
-        if (v > maxV) maxV = v;
-      }
+      const end = Math.min(d1, d2);
+      s.blocked = clearance < 0 && end >= skip && end > 0;
+      if (s.blocked) obstructions.push(s);
+      if ((s.blocked || (end >= near && end > 0)) && (!worst || v > worst.v)) worst = s;
       return s;
     });
+    const maxV = worst ? worst.v : -Infinity;
 
     const losClear = obstructions.length === 0;
-    // 工程慣例：第一菲涅耳區至少淨空 60% 才視為「良好」
+    // 工程慣例：第一菲涅耳區至少淨空 60% 才視為「良好」。要看淨空比最小的點：淨空公尺數
+    // 最小的常在端點附近，那裡菲涅耳區很窄，會漏掉路徑中段其實不夠的地方。
     const clear = losClear && (worst ? worst.ratio >= 0.6 : true);
 
     // 連結預算：自由空間損耗 + 繞射損耗
@@ -943,7 +992,7 @@
   }
 
   global.Elevation = {
-    fetchElevations, elevationAt, buildProfile, analyzePath, deygoutLossDb,
+    fetchElevations, elevationAt, buildProfile, analyzePath, deygoutLossDb, fetchWithin,
     computeCoveragePolygon, computeSkyline, skylineFromRays, skylinePeaks,
     skylineElevAt, skylineBlockAt, skylineHides,
     marchSkyline, ringTiles, demPixelM, despikeTile, SKY_RINGS,

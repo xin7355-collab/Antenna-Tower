@@ -35,6 +35,9 @@
 
   const registry = new Map();
   BUILTIN.forEach((g) => registry.set(g.id, { ...g, builtin: true }));
+  // 畫面上看到的是「北部」，檔案或使用者自然也會寫「北部」：當成同一個，不要變出第二個同名的群組
+  const BY_NAME = new Map(BUILTIN.map((g) => [g.name, g.id]));
+  const keyOf = (id) => BY_NAME.get(String(id)) || String(id);
   registry.set('me', { id: 'me', name: '我的位置', color: '#2f6fff', builtin: true, hidden: true });
 
   /** 字串 → 穩定的非負整數雜湊（djb2 變體） */
@@ -55,7 +58,8 @@
    */
   function register(id, name, color) {
     if (id == null || id === '') return null;
-    const key = String(id);
+    const key = keyOf(id);
+    if (!/^#[0-9a-f]{3,8}$/i.test(color || '')) color = null;     // 會直接寫進樣式，只收色碼
     let g = registry.get(key);
     if (!g) {
       g = { id: key, name: name || key, color: color || autoColor(key), builtin: false };
@@ -70,13 +74,13 @@
   /** 取得群組（未註冊者即時註冊，永遠不會回傳 null 除非 id 為空） */
   function resolve(id) {
     if (id == null || id === '') return null;
-    return registry.get(String(id)) || register(id);
+    return registry.get(keyOf(id)) || register(id);
   }
 
   /** 某個實體所屬的群組 id（無 group 欄位則依 type 落底） */
   function groupIdOf(ent) {
     if (!ent) return null;
-    if (ent.group != null && ent.group !== '') return String(ent.group);
+    if (ent.group != null && ent.group !== '') return keyOf(ent.group);
     return FALLBACK_BY_TYPE[ent.type] || null;
   }
 

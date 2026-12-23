@@ -10,6 +10,26 @@
   const Geo = global.Geo;
   const Elevation = global.Elevation;
   const S = global.SampleData;
+  const esc = UI.esc;        // 名稱、備註可能是別人檔案裡的，寫進 HTML 前一律跳脫
+
+  /** 設定的預設值。載入、匯入只收這裡有的欄位而且型別要對，見 Parse.cleanSettings */
+  const defaults = () => ({
+    freqMHz: 145.7, obsAntenna: 3, tgtAntenna: 6, k: Geo.K_DEFAULT, withCurvature: true,
+    eirpDbm: 37,      // 等效全向輻射功率（約 5 W）
+    rxGainDbi: 3,     // 接收天線增益
+    rxSensDbm: -110,  // 接收機靈敏度
+    showCoverage: false, // 各站臺的無線電視距圈
+    showSky: false,   // 天文疊加層
+    skyTime: null,    // null=現在；否則 ISO 字串（只在這次使用有效，重開就回到現在）
+    starMag: 2.2,     // 顯示星等上限
+    showSat: false,   // 衛星（ISS）
+    showConstellations: true, // 星座連線（北斗七星等）
+    hiddenGroups: [], // 被隱藏的群組 id
+    declination: -4.5, // 磁偏角（°，東偏為正）；羅盤讀到的是磁北，台灣約 -4.5
+    sats: ['iss'],    // 追蹤中的衛星（js/sats.js 目錄 id 或 norad-XXXXX）
+    hfov: 70,         // AR 水平視野角（°，沒開相機時）
+    camFov: 68,       // 相機鏡頭「長邊」視角（°）；開相機時畫面視角由它推算，雙指縮放校正的就是它
+  });
 
   const state = {
     me: { ...S.me },
@@ -17,26 +37,12 @@
     peaks: S.peaks.map((p) => ({ ...p })),
     markers: (S.markers || []).map((m) => ({ ...m })),   // 自訂位置標註
     selectedId: null,
+    targetId: null,            // 使用者自己選的地面目標：會存檔，下次開 App 接著用
     satellites: [],            // 即時衛星（ISS）方位仰角
-    analysisById: {},          // id -> analyzePath 結果（快取）
+    analysisById: {},          // id -> analyzePath 結果（不含整條剖面的取樣點）
     skyline: null,             // 天際線輪廓 { at, obsAlt, points }
     altFail: new Set(),        // 海拔查過但查不到的 id（不存檔；AR 也用它決定顯示「查詢中」或「未知」）
-    settings: {
-      freqMHz: 145.7, obsAntenna: 3, tgtAntenna: 6, k: Geo.K_DEFAULT, withCurvature: true,
-      eirpDbm: 37,      // 等效全向輻射功率（約 5 W）
-      rxGainDbi: 3,     // 接收天線增益
-      rxSensDbm: -110,  // 接收機靈敏度
-      showSky: false,   // 天文疊加層
-      skyTime: null,    // null=現在；否則 ISO 字串
-      starMag: 2.2,     // 顯示星等上限
-      showSat: false,   // 衛星（ISS）
-      showConstellations: true, // 星座連線（北斗七星等）
-      hiddenGroups: [], // 被隱藏的群組 id
-      declination: -4.5, // 磁偏角（°，東偏為正）；羅盤讀到的是磁北，台灣約 -4.5
-      sats: ['iss'],    // 追蹤中的衛星（js/sats.js 目錄 id 或 norad-XXXXX）
-      hfov: 70,         // AR 水平視野角（°，沒開相機時）
-      camFov: 68,       // 相機鏡頭「長邊」視角（°）；開相機時畫面視角由它推算，雙指縮放校正的就是它
-    },
+    settings: defaults(),
   };
 
   let mapView, arView;
@@ -61,15 +67,18 @@
   // 設定我的位置：立即更新畫面，高程與遮蔽在背景補上（不卡 UI）
   function setMyLocation(lat, lng) {
     placeAt(state.me, lat, lng);
-    state.analysisById = {};
-    state.skyline = null;   // 換位置了，舊的山體輪廓不再適用
-    saveSkyline();
-    const slEl = document.getElementById('skyline-status');
-    if (slEl) slEl.textContent = '';
+    state.me.at = Date.now();               // 哪時候的位置：放久了要提醒
+    reanalyze();
+    dropOldSkyline();
     saveState();
-    if (mapView.focus) mapView.focus(state.me);
-    refreshSelected();                      // 立刻反應
+    mapView.focus(state.me);
+    if (autoSel) autoPick(); else refreshSelected(true);      // 立刻反應
     fillAltitudes(true);
+  }
+
+  /** 山體輪廓只適用算的那個地點；移動超過 300 m 就作廢，只是重新定位一次則留著 */
+  function dropOldSkyline() {
+    if (state.skyline && !(Geo.distance(state.skyline.at, state.me) < 300)) clearSkyline();
   }
 
   // ---- 海拔補查 ----------------------------------------------------------
@@ -101,10 +110,13 @@
     return t;
   }
 
-  /** 查海拔，查不到的填 null（不丟例外、最多等 20 秒）。一律用最清楚的圖磚，山頂才不會被抹平 */
+  /**
+   * 查海拔，查不到的填 null（不丟例外、最多等 20 秒）。固定用 z13：拿 24 座山的官方高度比對，
+   * 平均差 z11 37 m、z12 25 m、z13 20 m，再放大也不會更準，圖磚反而大一倍。
+   */
   function lookupAlts(points) {
     const none = points.map(() => null);
-    const job = Elevation.fetchElevations(points, { zMin: 12, zMax: 12, maxRetry: 1, tolerateFailures: true })
+    const job = Elevation.fetchElevations(points, { zMin: 13, zMax: 13, maxRetry: 1, tolerateFailures: true })
       .then((r) => r.map((v) => (v != null && isFinite(v) ? Math.round(v) : null)), () => none);
     return Promise.race([job, new Promise((ok) => setTimeout(() => ok(none), 20000))]);
   }
@@ -120,15 +132,16 @@
       for (let i = 0; i < todo.length; i += 20) {
         const part = todo.slice(i, i + 20).map((t) => ({ t, key: posKey(t), lat: t.lat, lng: t.lng }));
         const got = await lookupAlts(part);
-        let selected = false;
+        let selected = false, found = false;
         part.forEach(({ t, key }, j) => {
           if (altJobs.get(t.id) === key) altJobs.delete(t.id);
           if (!wantsAlt(t) || posKey(t) !== key) return;     // 查的途中自己填了，或又移走了
-          if (got[j] != null) { t.alt = got[j]; t.altSrc = 'dem'; }
+          if (got[j] != null) { t.alt = got[j]; t.altSrc = 'dem'; found = true; }
           else if (t.alt == null) state.altFail.add(t.id);
           if (got[j] != null && (t.id === state.selectedId || t.type === 'me')) selected = true;
         });
         saveState();
+        if (found) reanalyze();
         if (selected) refreshSelected(); else render();
       }
     }
@@ -137,16 +150,35 @@
     if (left && altTry < ALT_RETRY_MS.length) altTimer = setTimeout(fillAltitudes, ALT_RETRY_MS[altTry++]);
   }
 
+  /**
+   * 內容沒變就不重建：手指按著的時候元素被換新，觸控事件會落在已脫離畫面的元素上，點了沒反應。
+   */
+  function setHtml(el, html) {
+    if (el && el._html !== html) { el.innerHTML = html; el._html = html; }
+  }
+
   /** 還不知道海拔時要顯示的字 */
   const altPending = (t) => (state.altFail.has(t.id) ? '海拔未知' : '海拔查詢中…');
 
   // ---- 本機儲存 ----------------------------------------------------------
+  /** 使用者自己建立（或匯入）的群組；內建的不必存 */
+  function ownGroups() {
+    const used = new Set(allTargets().map(Groups.groupIdOf));
+    return Groups.all().filter((g) => !g.builtin && used.has(g.id)).map(({ id, name, color }) => ({ id, name, color }));
+  }
+
   function saveState() {
     try {
       localStorage.setItem(LS_KEY, JSON.stringify({
         me: state.me, stations: state.stations, markers: state.markers, settings: state.settings,
+        groups: ownGroups(), target: state.targetId,
       }));
     } catch (_) { /* localStorage 可能被停用，忽略 */ }
+  }
+
+  /** 群組定義（顏色、名稱）要在資料之前註冊，才會用對顏色 */
+  function adoptGroups(list) {
+    if (Array.isArray(list)) list.forEach((g) => g && g.id && Groups.register(g.id, g.name, g.color));
   }
 
   /**
@@ -166,14 +198,31 @@
       }));
     } catch (_) { /* 空間不足或被停用：這次就不存，下次重算 */ }
   }
+
+  /** 不可以跟站臺、標註重複的代號 */
+  const reservedIds = () => ['me', ...state.peaks.map((p) => p.id)];
+
+  /** 座標可用？（順便把文字轉成數字；isFinite(null) 是 true，所以要先 parseFloat） */
+  const hasPos = (t) => !!t && isFinite(t.lat = parseFloat(t.lat)) && isFinite(t.lng = parseFloat(t.lng)) &&
+    Math.abs(t.lat) <= 90 && Math.abs(t.lng) <= 180;
+
+  /**
+   * 存檔裡的清單。舊版匯入別人的檔案不檢查，存下來的可能座標壞掉、沒有代號或代號重複；
+   * 這裡不擋的話，一筆壞資料就會讓整個 App 打不開，而且每次開都一樣。
+   */
+  function usable(list, type, others) {
+    const ok = list.filter(hasPos).map((t) => ({ ...t, type, name: String(t.name == null ? '' : t.name) || '未命名' }));
+    return Parse.mergePlaces([], ok, [...reservedIds(), ...others.map((t) => t.id)]).list;
+  }
+
   function loadState() {
     try {
       const raw = localStorage.getItem(LS_KEY);
       if (!raw) return;
       const d = JSON.parse(raw);
-      if (d.me) Object.assign(state.me, d.me);
+      if (hasPos(d.me)) Object.assign(state.me, d.me);
       if (Array.isArray(d.stations)) {
-        state.stations = d.stations;
+        state.stations = usable(d.stations, 'station', []);
         // 群組功能加入前存下的站臺沒有 group 欄位，會全部掉進「自訂站臺」。
         // 內建範例站臺（id 對得上）補回原本的地區群組。
         const sample = new Map(S.stations.map((x) => [x.id, x]));
@@ -182,9 +231,12 @@
           if (src && (st.group == null || st.group === '')) st.group = src.group;
         });
       }
-      if (Array.isArray(d.markers)) state.markers = d.markers;
+      if (Array.isArray(d.markers)) state.markers = usable(d.markers, 'marker', state.stations);
+      adoptGroups(d.groups);
+      if (typeof d.target === 'string') state.targetId = d.target;
+      S.upgrade([...state.stations, ...state.markers]);      // 舊版範例座標有些差了好幾公里，沒動過的換成正確的
       [state.me, ...state.stations, ...state.markers].forEach(adoptAlt);
-      if (d.settings) Object.assign(state.settings, d.settings);
+      Object.assign(state.settings, Parse.cleanSettings(d.settings, defaults()));
       // 輪廓：新版存在獨立的 key；舊版夾在主狀態裡（96 個方位、沒有遮擋斷點）
       let sl = null;
       try { sl = JSON.parse(localStorage.getItem(SKY_KEY) || 'null'); } catch (_) { sl = null; }
@@ -200,6 +252,7 @@
 
   function render() {
     learnGroups();
+    checkViewshed();
     mapView.render(state);
     arView.render(state);
     renderPanel();
@@ -211,9 +264,8 @@
   // ---- 站臺編輯器 --------------------------------------------------------
   /** 群組下拉選單的 <option>；最後一項可即時建立新群組 */
   function groupOptionsHtml(selectedId) {
-    const gs = global.Groups ? Groups.all() : [];
-    return gs.map((g) =>
-      `<option value="${g.id}"${g.id === selectedId ? ' selected' : ''}>${g.name}</option>`
+    return Groups.all().map((g) =>
+      `<option value="${esc(g.id)}"${g.id === selectedId ? ' selected' : ''}>${esc(g.name)}</option>`
     ).join('') + '<option value="__new__">＋ 新增群組…</option>';
   }
 
@@ -224,10 +276,18 @@
       if (!name || !name.trim()) { sel.value = Groups.groupIdOf(t) || ''; return false; }
       Groups.register(name.trim(), name.trim());
       t.group = name.trim();
+      sel.innerHTML = groupOptionsHtml(Groups.groupIdOf(t));      // 不重建的話，欄位會停在「＋ 新增群組…」
     } else {
       t.group = sel.value;
     }
+    showGroupsOf([t]);          // 換到隱藏中的群組就把它打開，否則正在編輯的東西會從畫面上消失
     return true;
+  }
+
+  /** 把面板捲到某個區塊。scrollIntoView 會連外層一起捲，iOS 上整個畫面會被頂上去 */
+  function scrollPanelTo(el) {
+    const panel = el && el.closest('.panel');
+    if (panel) panel.scrollTop += el.getBoundingClientRect().top - panel.getBoundingClientRect().top - 8;
   }
 
   /**
@@ -236,13 +296,15 @@
    */
   function revealEditor() {
     setTimeout(() => {
-      const el = document.getElementById('editor'), panel = el.closest('.panel');
-      // 只捲面板。scrollIntoView 會連外層一起捲，iOS 上整個畫面會被頂上去
-      if (panel) panel.scrollTop += el.getBoundingClientRect().top - panel.getBoundingClientRect().top - 8;
+      const el = document.getElementById('editor');
+      scrollPanelTo(el);
       const inp = el.querySelector('input[data-f="name"], input[data-mf="name"]');
       if (inp && !global.matchMedia('(pointer: coarse)').matches) { inp.focus(); inp.select(); }
     }, 60);
   }
+
+  /** 目標的天線離地高（沒填就是預設值；山峰、標註沒有塔）。規則只在 Geo.targetTopAlt 一處 */
+  const antOf = (t) => Geo.targetTopAlt({ type: t.type, antenna: t.antenna, alt: 0 }, state.settings.tgtAntenna);
 
   /** 編輯器裡的「高度＋離我多遠」說明；海拔不知道時講清楚並給重查 */
   function editorInfo(t) {
@@ -253,7 +315,7 @@
     if (Geo.altKnown(t)) {
       const top = Math.round(Geo.targetTopAlt(t, state.settings.tgtAntenna));
       alt = t.type === 'marker' ? `海拔 <b>${top} m</b>`
-        : `目前採用高度：<b>${top} m</b>（${Geo.usesTrueAlt(t) ? '真實高度優先' : `海拔 ${t.alt} + 天線 ${t.antenna || 0}`}）`;
+        : `目前採用高度：<b>${top} m</b>（${Geo.usesTrueAlt(t) ? '真實高度優先' : `海拔 ${t.alt} + 天線 ${antOf(t)}`}）`;
     } else if (state.altFail.has(t.id)) {
       alt = '<span class="warn">⚠ 查不到海拔（沒有網路，或地形服務沒回應）。可以自己填，或</span>' +
         '<button data-act="realt" class="mini2">重查海拔</button>';
@@ -263,10 +325,11 @@
 
   /** 就地更新編輯器裡會變的部分；內容沒變就不動，免得按到一半的按鈕被換掉 */
   function updateEditorInfo(el, t) {
-    const eff = el.querySelector('.ed-eff'), html = editorInfo(t);
-    if (eff && eff._html !== html) { eff.innerHTML = html; eff._html = html; }
+    setHtml(el.querySelector('.ed-eff'), editorInfo(t));
     const alt = el.querySelector('[data-f="alt"], [data-mf="alt"]');
     if (alt) alt.placeholder = state.altFail.has(t.id) ? '查不到，可自己填' : '查詢中…';
+    const vs = el.querySelector('#ed-viewshed');
+    if (vs) vs.textContent = viewshed && viewshed.id === t.id ? '✕ 清除地形涵蓋' : '🗺️ 地形涵蓋（粗估）';
   }
 
   /** 使用者改了編輯器的欄位：名稱等直接寫入，位置與海拔有連帶動作。共用於站臺與標註 */
@@ -292,11 +355,11 @@
       else { const v = parseFloat(raw); if (isFinite(v)) t.trueAlt = v; }
     } else if (f === 'antenna' || f === 'freqMHz') {
       const v = parseFloat(raw);
-      if (isFinite(v)) t[f] = v; else if (f === 'antenna') t[f] = 0; else delete t[f];
+      if (isFinite(v)) t[f] = v; else delete t[f];     // 清空 = 用預設值
     } else {
       t[f] = f === 'name' ? raw || t.name : value;     // 名稱不可清空，否則清單上只剩一塊空白
     }
-    state.analysisById = {};        // 資料改變，重算
+    reanalyze();
     saveState();
     refreshSelected();
     fillAltitudes(true);
@@ -310,9 +373,9 @@
       if (!ll) { UI.alert('沒有移動', Parse.coordProblem(inp.value) || '請先在左邊的欄位貼上新座標。'); return; }
       inp.value = '';
       placeAt(t, ll.lat, ll.lng);
-      state.analysisById = {};
+      reanalyze();
       saveState();
-      if (mapView.focus) mapView.focus(t);
+      mapView.focus(t);
       select(t.id);
       fillAltitudes(true);
       UI.toast(`已移動「${t.name}」`, 'ok');
@@ -360,10 +423,10 @@
     el.innerHTML =
       `<div class="ed-title">✏️ 編輯站臺</div>` +
       `<div class="ed-grid">` +
-      `<label>名稱<input data-f="name" type="text" value="${t.name.replace(/"/g, '&quot;')}"></label>` +
+      `<label>名稱<input data-f="name" type="text" value="${esc(t.name)}"></label>` +
       `<label>海拔(m)<input data-f="alt" type="number" value="${t.alt != null ? t.alt : ''}"></label>` +
-      `<label>天線(m)<input data-f="antenna" type="number" value="${t.antenna || 0}"></label>` +
-      `<label>頻率(MHz)<input data-f="freqMHz" type="number" step="0.001" value="${t.freqMHz || ''}"></label>` +
+      `<label>天線(m)<input data-f="antenna" type="number" placeholder="預設 ${state.settings.tgtAntenna}" value="${t.antenna != null ? t.antenna : ''}"></label>` +
+      `<label>頻率(MHz)<input data-f="freqMHz" type="number" step="0.001" placeholder="用上面選的" value="${t.freqMHz || ''}"></label>` +
       `<label>緯度<input data-f="lat" type="number" step="0.0001" value="${t.lat.toFixed(5)}"></label>` +
       `<label>經度<input data-f="lng" type="number" step="0.0001" value="${t.lng.toFixed(5)}"></label>` +
       `<label class="ed-wide">群組<select id="ed-group">${groupOptionsHtml(Groups.groupIdOf(t))}</select></label>` +
@@ -375,7 +438,7 @@
       `<input id="ed-movecoord" type="text" placeholder="貼座標把此站臺移過去（如 24.28,121.03）" />` +
       `<button id="ed-movebtn">移動</button></div>` +
       `<div class="ed-btns">` +
-      `<button id="ed-viewshed">🗺️ 計算地形涵蓋</button>` +
+      `<button id="ed-viewshed"></button>` +
       `<button id="ed-del" class="danger">刪除此站臺</button></div>` +
       `<div id="ed-vs-status" class="ed-vs-status"></div>`;
 
@@ -390,7 +453,9 @@
     };
     bindMove(t, 'ed-movecoord', 'ed-movebtn');
 
-    onTap('ed-viewshed', () => computeViewshed(t));
+    onTap('ed-viewshed', () => {
+      if (viewshed && viewshed.id === t.id) clearViewshed(); else computeViewshed(t);
+    });
     onTap('ed-del', async () => {
       if (!await UI.confirm('刪除站臺', `確定刪除「${t.name}」？此動作無法復原。`, '刪除', true)) return;
       state.stations = state.stations.filter((s) => s.id !== t.id);
@@ -422,13 +487,13 @@
     el.innerHTML =
       `<div class="ed-title">📌 編輯標註</div>` +
       `<div class="ed-grid">` +
-      `<label>名稱<input data-mf="name" type="text" value="${String(t.name).replace(/"/g, '&quot;')}"></label>` +
-      `<label>圖示<input data-mf="icon" type="text" maxlength="4" value="${t.icon || '📌'}"></label>` +
+      `<label>名稱<input data-mf="name" type="text" value="${esc(t.name)}"></label>` +
+      `<label>圖示<input data-mf="icon" type="text" maxlength="4" value="${esc(t.icon || '📌')}"></label>` +
       `<label>緯度<input data-mf="lat" type="number" step="0.0001" value="${t.lat.toFixed(5)}"></label>` +
       `<label>經度<input data-mf="lng" type="number" step="0.0001" value="${t.lng.toFixed(5)}"></label>` +
       `<label>海拔(m)<input data-mf="alt" type="number" value="${t.alt != null ? t.alt : ''}"></label>` +
       `<label>群組<select id="ed-mgroup">${groupOptionsHtml(Groups.groupIdOf(t))}</select></label>` +
-      `<label class="ed-wide">備註<input data-mf="note" type="text" placeholder="例如：空曠、南向無遮蔽" value="${String(t.note || '').replace(/"/g, '&quot;')}"></label>` +
+      `<label class="ed-wide">備註<input data-mf="note" type="text" placeholder="例如：空曠、南向無遮蔽" value="${esc(t.note)}"></label>` +
       `</div>` +
       `<div class="ed-icons">${MARKER_ICONS.map((i) =>
         `<button class="ed-ico${i === (t.icon || '📌') ? ' on' : ''}" data-ico="${i}">${i}</button>`).join('')}</div>` +
@@ -479,15 +544,11 @@
       .filter((g) => counts.has(g.id))
       .map((g) => {
         const off = hidden.indexOf(g.id) >= 0;
-        return `<button class="gf${off ? ' gf-off' : ''}" data-g="${g.id}" ` +
-          `title="${off ? '點一下顯示' : '點一下隱藏'}「${g.name}」">` +
-          `<i style="background:${g.color}"></i>${g.name}<b>${counts.get(g.id)}</b></button>`;
+        return `<button class="gf${off ? ' gf-off' : ''}" data-g="${esc(g.id)}" ` +
+          `title="${off ? '點一下顯示' : '點一下隱藏'}「${esc(g.name)}」">` +
+          `<i style="background:${g.color}"></i>${esc(g.name)}<b>${counts.get(g.id)}</b></button>`;
       });
-    el.innerHTML = rows.join('') ||
-      '<span class="gf-empty">尚無資料</span>';
-    el.querySelectorAll('.gf').forEach((b) => {
-      b.onclick = () => toggleGroup(b.dataset.g);
-    });
+    setHtml(el, rows.join('') || '<span class="gf-empty">尚無資料</span>');     // 點擊由外層處理，見 bindControls
   }
 
   function toggleGroup(id) {
@@ -503,7 +564,6 @@
   // 依無線電視距畫各站臺涵蓋圈（假設對方天線高 RX_H 公尺）
   const RX_H = 10;
   function updateCoverage() {
-    if (!mapView.setCoverage) return;
     if (!state.settings.showCoverage) { mapView.setCoverage([]); return; }
     // 海拔還不知道的先不畫：用 0 算出來的圈小得離譜
     const circles = state.stations.filter(Geo.altKnown).map((st) => ({
@@ -514,82 +574,174 @@
     mapView.setCoverage(circles);
   }
 
+  // ---- 路徑分析 ----------------------------------------------------------
+  // 分析過的地形剖面（id → { key, D, ground }）。只記高程，幾百個站臺也不佔什麼記憶體
+  const profiles = new Map();
+  const pathKey = (t) => `${posKey(state.me)}>${posKey(t)}`;
+
+  /** 路徑分析的條件。兩端的海拔知道就用已知的：地形資料在山頂會偏低，會誤判成被擋 */
+  function pathOpts(t) {
+    const me = state.me, ant = me.antenna != null ? me.antenna : state.settings.obsAntenna;
+    return {
+      obsAntenna: ant, tgtAntenna: antOf(t),
+      obsTopAlt: Geo.altKnown(me) ? me.alt + ant : null,
+      tgtTopAlt: Geo.altKnown(t) ? Geo.targetTopAlt(t, state.settings.tgtAntenna) : null,
+      freqMHz: t.freqMHz || state.settings.freqMHz, k: state.settings.k,
+    };
+  }
+
+  /** 記住結果。整條剖面有上千個取樣點，只有正在畫的那一條需要，其餘只留判定與損耗 */
+  function keepAnalysis(t, profile, analysis) {
+    const { samples, obstructions, ...rest } = analysis;
+    state.analysisById[t.id] = rest;
+    profiles.set(t.id, { key: pathKey(t), D: analysis.D,
+      ground: Float32Array.from(profile, (p) => (p.ground == null ? NaN : p.ground)) });
+  }
+
+  /** 同一條路徑抓過的地形；兩端任何一邊移動過就不能用，回傳 null */
+  function keptProfile(t) {
+    const p = profiles.get(t.id);
+    if (!p || p.key !== pathKey(t)) return null;
+    return Geo.samplePath(state.me, t, p.ground.length - 1).map((q, i) => ({
+      lat: q.lat, lng: q.lng, dist: q.frac * p.D, ground: isNaN(p.ground[i]) ? null : p.ground[i],
+    }));
+  }
+
+  /**
+   * 海拔、天線、頻率改了：地形不變，分析過的就地重算，不必重抓；移動過的作廢。
+   * 以前是全部清掉，改個站臺名稱，整份清單的「通／擋」就都不見了。
+   */
+  function reanalyze() {
+    Object.keys(state.analysisById).forEach((id) => {
+      const t = findEntity(id), prof = t && keptProfile(t);
+      if (prof) keepAnalysis(t, prof, Elevation.analyzePath(prof, pathOpts(t)));
+      else { delete state.analysisById[id]; profiles.delete(id); }
+    });
+  }
+
   // ---- 選取目標並計算 ----------------------------------------------------
   let selSeq = 0, fitFor = null;   // fitFor：還沒畫完、畫完要把地圖縮放到看得見整條路徑的目標 id
+  let autoSel = false;             // 目前的目標是 App 自己挑的（最近的站臺），不是使用者選的
+  let aimed = null;                // 上次把 AR 轉到哪裡
+  const SKY_ID = /^(sun$|moon$|pl-|star-|sat-)/;     // 天體與衛星的代號（js/sky.js 與下面的 satTick）
 
-  /** 資料有變（改欄位、海拔查到了、我移動了）：更新目前選取的目標，但不要把地圖拉走 */
-  function refreshSelected() {
-    if (state.selectedId) select(state.selectedId, { fit: false }); else render();
+  /** 資料有變（改欄位、海拔查到了）：更新目前選取的目標，但不要把地圖拉走。moved：我移動了 */
+  function refreshSelected(moved) {
+    if (state.selectedId) select(state.selectedId, { fit: false, refresh: true, moved }); else render();
+  }
+
+  /** 接著用上次選的目標；沒有（或已經刪除、被隱藏）就先挑最近的站臺，打開 App 就有東西可看 */
+  function autoPick() {
+    const seen = Groups.visible(allTargets(), state.settings.hiddenGroups);
+    const mine = seen.find((t) => t.id === state.targetId);
+    const near = seen.filter((t) => t.type === 'station' && Geo.distance(state.me, t) >= Geo.SAME_PLACE_M)
+      .sort((a, b) => Geo.distance(state.me, a) - Geo.distance(state.me, b))[0];
+    const t = mine || near;
+    select(t ? t.id : null, { auto: !mine, fit: false });
+  }
+
+  /** 選取中的天體或衛星不見了（關掉天空、取消勾選）：回到原本的地面目標 */
+  function checkSkyTarget() {
+    const id = state.selectedId;
+    if (id && !findEntity(id) && !arView.skyTarget(id)) autoPick();
   }
 
   /** 對準用的仰角；任一方的海拔還不知道就回傳 null（算出來的會是錯的） */
   function aimElev(target) {
     if (!Geo.altKnown(target) || !Geo.altKnown(state.me)) return null;
     // 顯示/對準用光學等效地球半徑，跟 AR 標籤與山稜線一致（分析仍用 4/3）
-    return Geo.elevationAngle((state.me.alt || 0) + (state.me.antenna || 0),
+    return Geo.elevationAngle(state.me.alt + (state.me.antenna || 0),
       Geo.targetTopAlt(target, state.settings.tgtAntenna), Geo.distance(state.me, target),
       state.settings.withCurvature, Elevation.K_OPTICAL);
   }
 
-  /** @param opts.fit false = 不要調整地圖視野 */
+  /** AR 轉向目標（沒開羅盤時）。只是資料更新、而使用者已經自己轉去看別處，就不要拉回來 */
+  function turnTo(az, el, force) {
+    const now = () => `${arView.heading.toFixed(1)}/${arView.pitch.toFixed(1)}`;
+    if (!force && aimed && aimed !== now()) return;
+    arView.lookAt(az, Math.max(0, el || 0));
+    aimed = now();
+  }
+
+  /** 面板上「往哪裡看」那一行 */
+  function renderAim() {
+    const id = state.selectedId, t = findEntity(id), sky = id && !t ? arView.skyTarget(id) : null;
+    const look = (az, el) => `<b>方位 ${Math.round(az) % 360}° ${Geo.compass8(az)}</b>　` +
+      (el == null ? '仰角要等海拔查到' : `<b>仰角 ${el.toFixed(1)}°</b>`);
+    let html = '';
+    if (t && t.type !== 'me') {
+      const d = Geo.distance(state.me, t);
+      html = d < Geo.SAME_PLACE_M ? '📍 就在「我的位置」，沒有方向可以對準'
+        : `${look(Geo.bearing(state.me, t), aimElev(t))}　距離 ${Geo.fmtDistance(d)}`;
+    } else if (sky) html = look(sky.az, sky.alt) + (sky.alt < 0 ? '　現在在地平線下，看不到' : '');
+    setHtml(document.getElementById('aim-hint'), html);
+  }
+
+  /** 目標選單下面那一行路徑結果；空字串 = 不顯示 */
+  function setBrief(html) {
+    setHtml(document.getElementById('aim-path'), html);
+    document.getElementById('btn-path').hidden = !html;
+  }
+
+  /**
+   * @param opts.fit     false = 不要調整地圖視野
+   * @param opts.refresh 只是資料更新，不是使用者重新選取；opts.moved = 而且是因為我移動了
+   * @param opts.auto    App 自己挑的，不記成使用者的選擇
+   */
   async function select(id, opts = {}) {
     const seq = ++selSeq;
-    const target = findEntity(id);
+    const target = findEntity(id), sky = !target && SKY_ID.test(id || '');
     const real = !!target && target.type !== 'me';
     // 剛選取就遇到資料更新（海拔常比路徑先查到）：沿用還沒完成的那次「調整視野」
     fitFor = opts.fit !== false || fitFor === id ? id : null;
-    state.selectedId = target ? id : null;
-    // AR 視角轉向面對選定目標，並顯示「往哪個方位/仰角看」的對準提示
-    const aimEl = document.getElementById('aim-hint');
-    const here = real && Geo.distance(state.me, target) < Geo.SAME_PLACE_M;   // 就在腳下，沒有方向可對準
-    let hint = '';
-    if (here) hint = `📍 <b>${target.name}</b> 就在「我的位置」，沒有方向可以對準`;
-    else if (real) {
-      const brg = Geo.bearing(state.me, target), elev = aimElev(target);
-      if (arView) arView.lookAt(brg, Math.max(0, elev || 0));
-      hint = `🎯 <b>${target.name}</b>：AR 中往 <b>方位 ${Math.round(brg)}° ${Geo.compass8(brg)}</b>、` +
-        (elev == null ? '仰角要等海拔查到才知道' : `仰角 ${elev.toFixed(1)}° 看`) +
-        `　·　距離 ${Geo.fmtDistance(Geo.distance(state.me, target))}`;
+    state.selectedId = target || sky ? id : null;
+    if (!opts.refresh) {
+      const pick = document.getElementById('target-pick');       // 選單看過沒選，再去點地圖或 AR：要跟著換
+      if (document.activeElement === pick) pick.blur();
+      autoSel = !!opts.auto;
+      if (!opts.auto && !sky) { state.targetId = real ? id : null; saveState(); }
+      mapView.clearPath();        // 上一個目標的路徑別留在畫面上，新的要等地形
+      mapView.cancelFit();
+      clearProfile();
     }
-    if (aimEl) aimEl.innerHTML = hint;
-    if (mapView.setTargetLine) mapView.setTargetLine(real ? state.me : null, target);
+    const here = real && Geo.distance(state.me, target) < Geo.SAME_PLACE_M;   // 就在腳下，沒有方向可對準
+    const star = sky ? arView.skyTarget(id) : null;
+    if (real && !here) turnTo(Geo.bearing(state.me, target), aimElev(target), !opts.refresh || opts.moved);
+    else if (star) turnTo(star.az, star.alt, !opts.refresh || opts.moved);
+    mapView.setTargetLine(real ? state.me : null, target);
     render();
 
     const info = document.getElementById('los-status');
     if (!real || here) {
       mapView.clearPath();
       clearProfile();
-      if (!here) info.textContent = '選一個站臺開始…';
-      else info.innerHTML = `<span class="warn">「${target.name}」和「我的位置」是同一點，距離 0、沒有方向，無法分析路徑。<br>` +
+      setBrief('');
+      if (here) info.innerHTML = `<span class="warn">「${esc(target.name)}」和「我的位置」是同一點，距離 0、沒有方向，無法分析路徑。<br>` +
         '如果你人不在那裡，是「我的位置」還停在這：</span><br><button data-act="relocate" class="mini2">📍 GPS 重新定位</button>';
+      else info.textContent = sky ? '選的是天體或衛星，沒有地面路徑可以分析。' : '選一個站臺開始…';
       return;
     }
-    info.textContent = '⏳ 取得地形剖面中…';
+    const kept = opts.refresh ? keptProfile(target) : null;       // 地形沒變就直接重算，不要閃一下「取得中」
+    if (!kept) { info.textContent = '⏳ 取得地形剖面中…'; setBrief('⏳ 路徑分析中…'); }
     try {
-      const profile = await Elevation.buildProfile(state.me, target, 96, { maxRetry: 2 });   // 人在等，別重試太久
+      const profile = kept || await Elevation.buildProfile(state.me, target, 96, { maxRetry: 2 });   // 人在等，別重試太久
       if (seq !== selSeq) return;          // 等資料時又選了別的，舊結果不要蓋上去
-      const analysis = Elevation.analyzePath(profile, {
-        obsAntenna: state.me.antenna || state.settings.obsAntenna,
-        tgtAntenna: target.antenna || state.settings.tgtAntenna,
-        tgtTopAlt: Geo.usesTrueAlt(target) ? Geo.targetTopAlt(target) : null,
-        freqMHz: target.freqMHz || state.settings.freqMHz,
-        k: state.settings.k,
-      });
-      state.analysisById[id] = analysis;
-      state._lastProfile = profile;
+      const analysis = Elevation.analyzePath(profile, pathOpts(target));
+      keepAnalysis(target, profile, analysis);
       mapView.drawPath(state.me, target, profile, analysis, fitFor === id);
       fitFor = null;
-      drawProfile(profile, analysis, target);
+      drawProfile({ analysis, name: target.name });
       arView.render(state);
-      renderLosStatus(target, analysis);
+      renderPanel();
+      renderLosStatus(analysis);
     } catch (err) {
       if (seq !== selSeq) return;
       clearProfile();
-      info.innerHTML = `<span class="warn">⚠️ 無法取得地形資料：${err.message}<br>` +
-        `（需要網路；離線時只能顯示距離與方位）</span>`;
+      setBrief('<span class="marg">⚠ 沒有地形資料，看不出有沒有被山擋住</span>');
+      info.innerHTML = `<span class="warn">⚠️ 無法取得地形資料：${esc(err.message)}<br>` +
+        '距離和方位仍然可以用，但看不出中間有沒有山擋住。</span>';
       // 仍畫出直線（無遮蔽判斷）
-      const profile = Geo.samplePath(state.me, target, 64).map((p) => ({ ...p, dist: p.frac * Geo.distance(state.me, target), ground: null }));
-      mapView.drawPath(state.me, target, profile, { samples: profile.map(() => ({ clearance: 1 })) }, fitFor === id);
+      mapView.drawPath(state.me, target, Geo.samplePath(state.me, target, 64), { samples: [] }, fitFor === id);
       fitFor = null;
     }
   }
@@ -610,10 +762,9 @@
     return base + m * 1000;
   }
 
-  function renderLosStatus(target, a) {
+  function renderLosStatus(a) {
     const info = document.getElementById('los-status');
-    const horizon = Geo.radioHorizonKm((state.me.alt || 0) + (state.me.antenna || 0), state.settings.k)
-                  + Geo.radioHorizonKm(Geo.targetTopAlt(target, state.settings.tgtAntenna), state.settings.k);
+    const horizon = Geo.radioHorizonKm(a.h1, state.settings.k) + Geo.radioHorizonKm(a.h2, state.settings.k);
     const worst = a.worst;
     const rows = [];
     if (a.clear) {
@@ -633,6 +784,10 @@
     const rxPower = state.settings.eirpDbm + state.settings.rxGainDbi - a.totalLoss;
     const margin = linkMargin(a);                   // 連結餘裕 (dB)
     const marginCls = margin >= 10 ? 'ok' : margin >= 0 ? 'marg' : 'bad';
+    setBrief((a.clear ? '<span class="ok">✓ 路徑淨空</span>'
+      : a.losClear ? '<span class="marg">△ 看得到，但淨空不太夠</span>'
+      : `<span class="bad">✗ 被山擋住</span>（${Geo.fmtDistance(worst.dist)} 處高出 ${Math.max(1, Math.round(-worst.clearance))} m）`) +
+      `　餘裕 <span class="${marginCls}">${margin >= 0 ? '+' : ''}${margin.toFixed(0)} dB</span>`);
     rows.push(`<div class="sub">路徑損耗：${a.totalLoss.toFixed(1)} dB` +
       `（自由空間 ${a.fspl.toFixed(1)} + 繞射 ${a.diffractionLoss.toFixed(1)}）</div>`);
     if (a.diffractionMulti != null) {
@@ -645,28 +800,48 @@
     info.innerHTML = rows.join('');
   }
 
-  // ---- 地形感知涵蓋多邊形 ------------------------------------------------
-  let computingVs = false;
+  // ---- 地形涵蓋（粗估）---------------------------------------------------
+  // 畫好之後，那個站臺要是移走、改了高度、刪掉或隱藏，圖就不對了，要跟著清掉（以前會一直留在地圖上）
+  let viewshed = null, computingVs = false;        // viewshed：{ id, key }
+  const vsKey = (s) => [s.lat, s.lng, s.alt, s.antenna, s.trueAlt].join('|');
+
+  function clearViewshed() {
+    viewshed = null;
+    mapView.setViewshed(null);
+    renderEditor();
+  }
+
+  function checkViewshed() {
+    const s = viewshed && state.stations.find((x) => x.id === viewshed.id);
+    if (viewshed && (!s || vsKey(s) !== viewshed.key || Groups.isHidden(s, state.settings.hiddenGroups))) clearViewshed();
+  }
+
   async function computeViewshed(station) {
-    if (computingVs || !mapView.setViewshed) return;
+    if (computingVs) return;
+    const status = (html) => {
+      const el = document.getElementById('ed-vs-status');
+      if (el && state.selectedId === station.id) el.innerHTML = html;       // 編輯器可能已經換成別的站臺
+    };
+    if (!Geo.altKnown(station)) { status('<span class="warn">還不知道這個站臺的海拔，查到或自己填好之後再算。</span>'); return; }
     computingVs = true;
-    const el = document.getElementById('ed-vs-status');
-    if (el) el.textContent = '⏳ 發射射線、計算地形遮蔽中…';
+    status('⏳ 計算地形遮蔽中…');
+    const key = vsKey(station);
     try {
       const poly = await Elevation.computeCoveragePolygon(station, {
-        antenna: station.antenna || state.settings.tgtAntenna,
-        topAlt: Geo.usesTrueAlt(station) ? Geo.targetTopAlt(station) : null,
+        topAlt: Geo.targetTopAlt(station, state.settings.tgtAntenna),
         rxHeight: RX_H,
         freqMHz: station.freqMHz || state.settings.freqMHz,
         k: state.settings.k,
       });
-      mapView.setViewshed(poly, '#f5b942');
-      if (el) el.innerHTML = `<span class="ok">✓ 已畫出「${station.name}」地形涵蓋（黃色虛線）</span>`;
-      // 切到地圖分頁以便看到結果
-      const mapTab = document.querySelector('.tab[data-view="view-map"]');
-      if (mapTab) mapTab.click();
+      if (state.stations.includes(station) && vsKey(station) === key) {
+        viewshed = { id: station.id, key };
+        mapView.setViewshed(poly, station.name);
+        status('<span class="ok">✓ 已畫在地圖上（黃色虛線）。這是沿 24 個方向粗略估計的，要確定通不通請看「路徑分析」。</span>');
+        renderEditor();
+        showTab('view-map');
+      } else status('');
     } catch (err) {
-      if (el) el.innerHTML = `<span class="warn">⚠️ 計算失敗：${err.message}（需連線 open-meteo.com）</span>`;
+      status(`<span class="warn">⚠️ 沒有算出來：${esc(err.message)}</span>`);
     }
     computingVs = false;
   }
@@ -682,7 +857,7 @@
     if (btn) btn.disabled = true;
     try {
       let retrying = '';
-      const sl = await Elevation.computeSkyline(state.me, {
+      const sl = await Elevation.computeSkyline({ ...state.me }, {
         eyeHeight: state.me.antenna || 2,
         onProgress: (done, total) => {
           const pct = Math.round((done / total) * 100);
@@ -697,6 +872,7 @@
           if (el) el.textContent = `⏳ 取地形中…${retrying}`;
         },
       });
+      if (Geo.distance(sl.at, state.me) >= 300) throw new Error('計算途中「我的位置」變了，請再按一次「畫出輪廓」');
       state.skyline = sl;
       saveSkyline();        // 存起來，下次開 App 不必再抓一次
       const peaks = Elevation.skylinePeaks(sl.points);
@@ -707,12 +883,10 @@
           `${peaks.length} 座山頭）。稍後再按一次可補齊剩下的。</span>`
         : `<span class="ok">✓ 已畫出山體輪廓（${sl.points.length} 個方位${range}、` +
           `找到 ${peaks.length} 座山頭）</span>`;
-      showARTab();
+      showTab('view-ar');
       arView.render(state);
     } catch (err) {
-      const rate = /429|過於頻繁/.test(err.message);
-      if (el) el.innerHTML = `<span class="warn">⚠️ 山體輪廓計算失敗：${err.message}` +
-        `${rate ? '' : '（需連線 s3.amazonaws.com 地形圖磚；備援 open-meteo.com）'}</span>`;
+      if (el) el.innerHTML = `<span class="warn">⚠️ 山體輪廓沒有算出來：${esc(err.message)}</span>`;
     }
     if (btn) btn.disabled = false;
     computingSky = false;
@@ -730,27 +904,33 @@
   let analyzing = false;
   async function analyzeAll() {
     if (analyzing) return;
-    analyzing = true;
     const prog = document.getElementById('analyze-progress');
-    const list = state.stations;
-    let done = 0, failed = 0;
+    const list = Groups.visible(state.stations, state.settings.hiddenGroups)
+      .filter((s) => Geo.distance(state.me, s) >= Geo.SAME_PLACE_M)
+      .sort((a, b) => Geo.distance(state.me, a) - Geo.distance(state.me, b));
+    if (!list.length) { prog.textContent = '沒有可以分析的站臺'; return; }
+    analyzing = true;
+    const from = posKey(state.me);
+    let done = 0, failed = 0, row = 0, stop = '';
     for (const st of list) {
-      prog.textContent = `分析中… ${done + 1}/${list.length}（${st.name}）`;
+      prog.textContent = `分析中… ${done + failed + 1}/${list.length}（${st.name}）`;
+      const key = pathKey(st);
       try {
-        const profile = await Elevation.buildProfile(state.me, st, 96);
-        state.analysisById[st.id] = Elevation.analyzePath(profile, {
-          obsAntenna: state.me.antenna || state.settings.obsAntenna,
-          tgtAntenna: st.antenna || state.settings.tgtAntenna,
-          tgtTopAlt: Geo.usesTrueAlt(st) ? Geo.targetTopAlt(st) : null,
-          freqMHz: st.freqMHz || state.settings.freqMHz,
-          k: state.settings.k,
-        });
-      } catch (err) { failed++; }
-      done++;
-      renderPanel();
+        const profile = await Elevation.buildProfile(state.me, st, 96, { maxRetry: 1 });
+        row = 0;
+        if (posKey(state.me) !== from) { stop = '「我的位置」變了，請再按一次'; break; }
+        if (pathKey(st) !== key || !state.stations.includes(st)) continue;      // 途中被移走或刪除
+        keepAnalysis(st, profile, Elevation.analyzePath(profile, pathOpts(st)));
+        done++;
+        renderPanel();
+      } catch (err) {
+        failed++;
+        // 連續兩個都抓不到就是沒網路了；一個一個試完要等好幾分鐘
+        if (++row >= 2) { stop = err.message; break; }
+      }
     }
-    prog.textContent = failed
-      ? `完成，但 ${failed} 個站臺無法取得高程（需連線 open-meteo.com）`
+    prog.textContent = stop ? `⚠ 分析到一半停下（完成 ${done}/${list.length}）：${stop}`
+      : failed ? `完成 ${done} 個，另外 ${failed} 個拿不到地形資料，稍後可以再按一次`
       : `✓ 已分析 ${done} 個站臺，依路徑品質排序`;
     analyzing = false;
   }
@@ -758,12 +938,11 @@
   // ---- 資訊面板 ----------------------------------------------------------
   function renderPanel() {
     const listEl = document.getElementById('target-list');
-    const hidden = state.settings.hiddenGroups || [];
-    const visible = global.Groups ? Groups.visible(allTargets(), hidden) : allTargets();
+    const visible = Groups.visible(allTargets(), state.settings.hiddenGroups);
 
     // 找出最佳可通站臺（可通且餘裕最大）
     let best = null, bestM = -Infinity;
-    state.stations.forEach((t) => {
+    visible.filter((t) => t.type === 'station').forEach((t) => {
       const a = state.analysisById[t.id];
       if (a && a.losClear) { const m = linkMargin(a); if (m > bestM) { bestM = m; best = t.id; } }
     });
@@ -795,89 +974,118 @@
         : `${where} · ` + (Geo.altKnown(t)
           ? `${Math.round(Geo.targetTopAlt(t, state.settings.tgtAntenna))}m${Geo.usesTrueAlt(t) ? '✎' : ''}`
           : altPending(t)) + marginTxt;
-      return `<li class="tgt${sel}${customCls}" data-id="${t.id}">` +
-        `<span class="t-ico">${ico}</span>` +
-        `<span class="t-main"><b>${t.name}</b> ${badge}${star}${customBadge}` +
-        `<small>${sub}</small></span></li>`;
+      return `<li class="tgt${sel}${customCls}" data-id="${esc(t.id)}">` +
+        `<span class="t-ico">${esc(ico)}</span>` +
+        `<span class="t-main"><b>${esc(t.name)}</b> ${badge}${star}${customBadge}` +
+        `<small>${esc(sub)}</small></span></li>`;
     };
 
-    const listHtml = !global.Groups
-      ? visible.slice().sort(sortInGroup).map(rowHtml).join('')
-      : Groups.partition(visible).map(({ group, items }) =>
-        `<li class="tgt-group"><i style="background:${group.color}"></i>${group.name}` +
-        `<b>${items.length}</b></li>` +
-        items.slice().sort(sortInGroup).map(rowHtml).join('')
-      ).join('');
-    // 內容沒變就不重建：手指按著某一列時若整份清單被換新，
-    // 那一列的觸控事件會落在已脫離畫面的元素上，點選就失效了。
-    if (listEl._html !== listHtml) { listEl.innerHTML = listHtml; listEl._html = listHtml; }
-
+    const listHtml = Groups.partition(visible).map(({ group, items }) =>
+      `<li class="tgt-group"><i style="background:${group.color}"></i>${esc(group.name)}` +
+      `<b>${items.length}</b></li>` +
+      items.slice().sort(sortInGroup).map(rowHtml).join('')
+    ).join('');
+    setHtml(listEl, listHtml);
+    renderPicker(visible);
+    renderAim();
 
     document.getElementById('me-coord').textContent =
       `${state.me.lat.toFixed(4)}, ${state.me.lng.toFixed(4)} · ` +
       `${state.me.alt != null ? `海拔 ${state.me.alt}m` : altPending(state.me)} · 天線 ${state.me.antenna}m`;
-    // 自己加的地點跟我重疊：多半是「我的位置」被設成了那個地點，所有距離方位都會跟著錯
-    const twin = allTargets().find((t) => t.custom && Geo.distance(state.me, t) < Geo.SAME_PLACE_M);
-    document.getElementById('me-warn').textContent = twin
-      ? `⚠ 和「${twin.name}」是同一點。如果你人不在那裡，請按「GPS 定位」更新。` : '';
+    document.getElementById('me-warn').textContent = meWarning();
   }
 
-  function clearProfile() {
-    const cv = document.getElementById('profile');
-    cv.getContext('2d').clearRect(0, 0, cv.width, cv.height);
+  /** 「我的位置」可能不對的提醒。所有距離、方位、仰角都從它算起，它錯了全部都會錯 */
+  function meWarning() {
+    const me = state.me, tell = '請按「GPS 定位」更新。';
+    // 自己加的地點跟我重疊：多半是「我的位置」被設成了那個地點
+    const twin = allTargets().find((t) => t.custom && Geo.distance(me, t) < Geo.SAME_PLACE_M);
+    if (twin) return `⚠ 和「${twin.name}」是同一點。如果你人不在那裡，${tell}`;
+    if (!me.at && Geo.distance(me, S.me) < 1) return `⚠ 現在用的是範例位置（臺東），${tell}`;
+    const h = me.at ? (Date.now() - me.at) / 3600e3 : 0;
+    return h < 12 ? '' : `⚠ 這是 ${h < 48 ? `${Math.round(h)} 小時` : `${Math.round(h / 24)} 天`}前的位置，如果你已經移動，${tell}`;
+  }
+
+  /**
+   * 最上面的目標選單。清單在面板很下面，在現場換目標要捲很遠；用系統原生的選單，字大又好按。
+   * 正開著選的時候不可以動它，iOS 會直接把選單關掉。
+   */
+  function renderPicker(visible) {
+    const el = document.getElementById('target-pick'), id = state.selectedId;
+    if (document.activeElement === el) return;
+    const sky = id && !findEntity(id) ? arView.skyTarget(id) : null;
+    const opt = (t) => {
+      const d = Geo.distance(state.me, t);
+      return `<option value="${esc(t.id)}">${esc(t.name)}　${d < Geo.SAME_PLACE_M ? '就在這裡'
+        : `${Geo.fmtDistance(d)} ${Geo.compass8(Geo.bearing(state.me, t))}`}</option>`;
+    };
+    const near = (a, b) => Geo.distance(state.me, a) - Geo.distance(state.me, b);
+    setHtml(el, '<option value="">— 請選擇 —</option>' + (sky ? `<option value="${esc(id)}">${esc(sky.name)}</option>` : '') +
+      Groups.partition(visible).map(({ group, items }) =>
+        `<optgroup label="${esc(group.name)}">${items.slice().sort(near).map(opt).join('')}</optgroup>`).join(''));
+    el.value = id || '';
   }
 
   // ---- 地形剖面圖 (canvas) ----------------------------------------------
-  function drawProfile(profile, analysis, target) {
-    const cv = document.getElementById('profile');
-    const ctx = cv.getContext('2d');
-    const W = cv.width = cv.clientWidth * (global.devicePixelRatio || 1);
-    const H = cv.height = cv.clientHeight * (global.devicePixelRatio || 1);
-    ctx.clearRect(0, 0, W, H);
-    const pad = 26 * (global.devicePixelRatio || 1);
+  let drawn = null;       // 目前畫的是哪一條 { analysis, name }；面板寬度變了（轉橫、分割畫面）要重畫
+  function clearProfile() { drawProfile(null); }
 
-    const D = analysis.D;
-    const maxH = Math.max(...analysis.samples.map((s) => Math.max(s.ground || 0, s.los))) * 1.1 + 50;
-    const x = (d) => pad + (d / D) * (W - 2 * pad);
-    const y = (h) => H - pad - (h / maxH) * (H - 2 * pad);
+  function drawProfile(d) {
+    drawn = d;
+    const cv = document.getElementById('profile'), ctx = cv.getContext('2d');
+    const r = global.devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
+    cv.width = Math.round(W * r); cv.height = Math.round(H * r);       // 設定尺寸會順便清空
+    if (!d || !W) return;
+    ctx.scale(r, r);                                                    // 以下都用 CSS 像素
+    const { analysis: a } = d, s = a.samples, SIDE = 12, TOP = 24, FOOT = 10;
+    // 上緣要容得下地形（含曲率鼓起）與菲涅耳區，高山才不會被切掉
+    const maxH = s.reduce((m, p) => Math.max(m, (p.ground || 0) + p.bulge, p.los + (isFinite(p.fresnel) ? p.fresnel : 0)), 50);
+    const x = (dist) => SIDE + (dist / a.D) * (W - 2 * SIDE);
+    const y = (h) => H - FOOT - (h / maxH) * (H - TOP - FOOT);
+    const area = (style, pts) => {
+      ctx.beginPath();
+      pts.forEach(([px, py], i) => (i ? ctx.lineTo(px, py) : ctx.moveTo(px, py)));
+      ctx.closePath();
+      ctx.fillStyle = style;
+      ctx.fill();
+    };
+    ctx.save();
+    ctx.beginPath(); ctx.rect(SIDE, 0, W - 2 * SIDE, H - FOOT); ctx.clip();     // 菲涅耳區別畫到海平面以下
+    area('#7a5b3a', [[x(0), y(0)], ...s.map((p) => [x(p.dist), y((p.ground || 0) + p.bulge)]), [x(a.D), y(0)]]);
+    area('rgba(47,111,255,0.15)', [...s.map((p) => [x(p.dist), y(p.los + p.fresnel)]),
+      ...s.slice().reverse().map((p) => [x(p.dist), y(p.los - p.fresnel)])]);
+    ctx.restore();
 
-    // 地面填色（含曲率鼓起）
-    ctx.beginPath();
-    ctx.moveTo(x(0), y(0));
-    analysis.samples.forEach((s) => ctx.lineTo(x(s.dist), y((s.ground || 0) + s.bulge)));
-    ctx.lineTo(x(D), y(0));
-    ctx.closePath();
-    ctx.fillStyle = '#7a5b3a';
-    ctx.fill();
+    ctx.strokeStyle = a.losClear ? '#2f6fff' : '#e23b3b';
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(x(0), y(a.h1)); ctx.lineTo(x(a.D), y(a.h2)); ctx.stroke();
 
-    // 第一菲涅耳區（半透明橢圓帶）
-    ctx.beginPath();
-    analysis.samples.forEach((s, i) => { const p = i ? 'lineTo' : 'moveTo'; ctx[p](x(s.dist), y(s.los + s.fresnel)); });
-    for (let i = analysis.samples.length - 1; i >= 0; i--) { const s = analysis.samples[i]; ctx.lineTo(x(s.dist), y(s.los - s.fresnel)); }
-    ctx.closePath();
-    ctx.fillStyle = 'rgba(47,111,255,0.15)';
-    ctx.fill();
-
-    // 視線直線
-    ctx.strokeStyle = analysis.losClear ? '#2f6fff' : '#e23b3b';
-    ctx.lineWidth = 2 * (global.devicePixelRatio || 1);
-    ctx.beginPath();
-    ctx.moveTo(x(0), y(analysis.h1));
-    ctx.lineTo(x(D), y(analysis.h2));
-    ctx.stroke();
-
-    // 端點標示
+    // 端點標示：目標名稱靠右對齊，太長就截短，不會跑出圖外
     ctx.fillStyle = '#fff';
-    ctx.font = `${12 * (global.devicePixelRatio || 1)}px system-ui`;
-    ctx.fillText('我', x(0), y(analysis.h1) - 6);
-    ctx.fillText(target.name, x(D) - 40, y(analysis.h2) - 6);
+    ctx.font = '12px system-ui, sans-serif';
+    ctx.fillText('我', x(0), y(a.h1) - 6);
+    let name = [...d.name];
+    const room = W - 2 * SIDE - 30, fits = (n) => ctx.measureText(n).width <= room;
+    if (!fits(d.name)) { while (name.length > 1 && !fits(name.join('') + '…')) name.pop(); name.push('…'); }
+    ctx.textAlign = 'right';
+    ctx.fillText(name.join(''), x(a.D), y(a.h2) - 6);
+  }
+
+  /** ISO 時間 → datetime-local 欄位要的「當地時間」寫法；null = 現在 = 空白 */
+  function localInput(iso) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    return new Date(d - d.getTimezoneOffset() * 60e3).toISOString().slice(0, 16);
   }
 
   // 讓表單欄位反映目前 state（載入/匯入/還原後呼叫）
   function syncControls() {
     const set = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
     const chk = (id, v) => { const el = document.getElementById(id); if (el) el.checked = v; };
-    set('opt-freq', state.settings.freqMHz);
+    const fq = document.getElementById('opt-freq'), mhz = state.settings.freqMHz;
+    // 匯入的設定可能是選單裡沒有的頻率：補一個選項，不然會顯示成空白
+    if (![...fq.options].some((o) => Number(o.value) === mhz)) fq.add(new Option(`${mhz} MHz`, mhz));
+    set('opt-freq', mhz);
     set('opt-ant', state.me.antenna);
     set('opt-eirp', state.settings.eirpDbm);
     set('opt-rxg', state.settings.rxGainDbi);
@@ -891,6 +1099,9 @@
     set('opt-decl', state.settings.declination != null ? state.settings.declination : -4.5);
     set('opt-hfov', state.settings.hfov || 70);
     set('opt-camfov', Math.round(state.settings.camFov || 68));
+    set('opt-skytime', localInput(state.settings.skyTime));
+    arView.setBaseFov(state.settings.hfov);
+    arView.refreshCamFov();
     skyTicker();
     satTicker();
   }
@@ -899,7 +1110,7 @@
   let skyTimer = null;
   function skyTicker() {
     const live = state.settings.showSky && !state.settings.skyTime;
-    if (live && !skyTimer) skyTimer = setInterval(() => arView && arView.render(state), 20000);
+    if (live && !skyTimer) skyTimer = setInterval(() => { arView.render(state); renderAim(); }, 20000);
     if (!live && skyTimer) { clearInterval(skyTimer); skyTimer = null; }
   }
 
@@ -911,6 +1122,7 @@
   let satWasUp = {};          // id -> 上一刻是否在地平線上（升起偵測）
   let satPassCache = {};      // id -> { at, me:{lat,lng}, pass }
   let satPrev = null, satPred = null, satFallbackBusy = false;   // ISS 備援用
+  let issLive = null;         // ISS 備援最近一次的位置 { at, entry }
 
   function selectedSatIds() {
     const ids = (state.settings.sats && state.settings.sats.length) ? state.settings.sats : ['iss'];
@@ -957,8 +1169,13 @@
       orbit: p.orbit, sunlit: p.sunlit, nakedEye: p.nakedEye,
     }));
 
-    // ISS 備援：有勾但 TLE 抓不到
-    if (ids.indexOf('iss') >= 0 && (!global.Sats || !Sats.hasTle('iss'))) fetchISSFallback();
+    // ISS 備援：有勾但 TLE 真的抓不到（還在抓的時候先等）。新位置要等網路，回來之前先留著上一筆，
+    // 不然每一拍都會消失一下，正在對準的人會看到提示閃掉
+    if (ids.indexOf('iss') >= 0 && withTle.indexOf('iss') < 0 &&
+        (!global.Sats || !Sats.available || Sats.getStatus('iss').state === 'error')) {
+      if (issLive && now - issLive.at < 20000) state.satellites.push(issLive.entry);
+      fetchISSFallback();
+    }
 
     // 升起偵測（每顆獨立）
     state.satellites.forEach((sx) => {
@@ -992,15 +1209,18 @@
     }
     if (parts.length) setSkyHint(parts.join('　'));
     const best = leoUp[0] || geoUp[0];
-    if (satJustOn && best) { showARTab(); if (arView) arView.lookAt(best.az, Math.max(0, best.alt)); }
-    satJustOn = false;
+    if (satJustOn && state.satellites.length) {       // 軌道資料還沒到就先留著，等有位置再帶他看
+      if (best) { showTab('view-ar'); arView.lookAt(best.az, Math.max(0, best.alt)); }
+      satJustOn = false;
+    }
 
     if (mapView.setSatellites) {
       mapView.setSatellites(state.satellites.map((sx) => ({
         id: sx.satId, name: (sx.fullName || sx.name).replace('🛰 ', ''), lat: sx.subLat, lng: sx.subLng, alt: sx.alt,
       })));
     }
-    if (arView) arView.render(state);
+    arView.render(state);
+    renderAim();
   }
 
   // ---- ISS 備援（wheretheiss 即時 API + 圓軌道近似過境預測）--------------
@@ -1016,14 +1236,17 @@
     if (satFallbackBusy) return;
     satFallbackBusy = true;
     try {
-      const r = await fetch('https://api.wheretheiss.at/v1/satellites/25544');
-      if (!r.ok) throw new Error('ISS API ' + r.status);
-      const j = await r.json();
+      const j = await Elevation.fetchWithin(10000, 'https://api.wheretheiss.at/v1/satellites/25544', (r) => {
+        if (!r.ok) throw new Error('ISS API ' + r.status);
+        return r.json();
+      });
+      if (!state.settings.showSat || selectedSatIds().indexOf('iss') < 0) return;      // 等的時候關掉了
       const la = Sky.lookAngles(state.me, { lat: j.latitude, lng: j.longitude, altKm: j.altitude });
       const entry = {
         id: 'sat-iss', satId: 'iss', name: '🛰 ISS', fullName: 'ISS 國際太空站', type: 'sat',
         az: la.az, alt: la.el, rangeKm: la.rangeKm, subLat: j.latitude, subLng: j.longitude,
       };
+      issLive = { at: Date.now(), entry };
       state.satellites = state.satellites.filter((sx) => sx.satId !== 'iss').concat([entry]);
 
       const cur = { lat: j.latitude, lng: j.longitude, altKm: j.altitude,
@@ -1043,12 +1266,10 @@
       if (state.settings.showSat && !othersWithTle.length) {
         if (la.el >= 0) {
           setSkyHint(`🛰 ISS 在地平線上！往 方位 ${Math.round(la.az)}° ${Geo.compass8(la.az)}、仰角 ${la.el.toFixed(0)}° 看（距離 ${Math.round(la.rangeKm)} km）`);
-          if (satJustOn || satWasUp.iss === false) {
-            showARTab();
-            if (arView) arView.lookAt(la.az, Math.max(0, la.el));
-            if (satWasUp.iss === false && global.UI) UI.toast('🛰 ISS 升起了！AR 已轉向它', 'ok', 5000);
-            satJustOn = false;
-          }
+          if (satJustOn) { showTab('view-ar'); arView.lookAt(la.az, Math.max(0, la.el)); }
+          // 只是升起來了就通知一聲，不要把使用者正在看的地圖或目標換掉
+          else if (satWasUp.iss === false) UI.toast('🛰 ISS 國際太空站 升起了！', 'ok', 5000);
+          satJustOn = false;
         } else {
           setSkyHint(`🛰 ISS 目前在地平線下（方位 ${Math.round(la.az)}° ${Geo.compass8(la.az)}、仰角 ${la.el.toFixed(0)}°）${nextPassText(now)}`);
           satJustOn = false;
@@ -1064,29 +1285,31 @@
       if (state.settings.showSat && !state.satellites.length) {
         setSkyHint('🛰 無法取得衛星軌道資料（網路或服務暫時擋住），稍後會自動再試');
       }
-    }
-    satFallbackBusy = false;
-    if (arView) arView.render(state);
+    } finally { satFallbackBusy = false; }
+    arView.render(state);
+    renderAim();
   }
 
-  async function satStart() {
-    satJustOn = true;
+  /** userOn：使用者剛打開（要帶他看），開 App 時沿用上次的設定則不搶畫面 */
+  async function satStart(userOn) {
+    satJustOn = !!userOn;
+    // 位置是本地算的，5 秒一拍很便宜；ISS 備援自己有 in-flight 防護。計時器要先開：
+    // 等軌道資料的期間又關掉或再開一次，才不會多出一個停不下來的
+    satTimer = setInterval(() => { if (!document.hidden) satTick(); }, 5000);
     setSkyHint('🛰 取得衛星軌道資料中…');
     if (global.Sats && Sats.available) {
       await Sats.ensureTles(selectedSatIds(), { onStatus: () => renderSatList() });
       renderSatList();
     }
     satTick();
-    // 位置是本地算的，5 秒一拍很便宜；ISS 備援自己有 in-flight 防護
-    satTimer = setInterval(() => { if (!document.hidden) satTick(); }, 5000);
   }
 
-  function satTicker() {
-    if (state.settings.showSat && !satTimer) satStart();
+  function satTicker(userOn) {
+    if (state.settings.showSat && !satTimer) satStart(userOn);
     if (!state.settings.showSat && satTimer) {
       clearInterval(satTimer); satTimer = null; state.satellites = [];
-      if (mapView.setSatellites) mapView.setSatellites([]);
-      if (arView) arView.render(state);
+      mapView.setSatellites([]);
+      arView.render(state);
     }
   }
 
@@ -1095,10 +1318,10 @@
     saveState();
     renderSatList();
     satPassCache = {};
-    if (state.settings.showSat && global.Sats && Sats.available) {
-      Sats.ensureTles(selectedSatIds(), { onStatus: () => renderSatList() })
-        .then(() => { renderSatList(); satTick(); });
-    }
+    if (!state.settings.showSat || !global.Sats || !Sats.available) return Promise.resolve();
+    satTick(); checkSkyTarget();          // 拿掉的馬上消失，不必等別顆的軌道資料
+    return Sats.ensureTles(selectedSatIds(), { onStatus: () => renderSatList() })
+      .then(() => { renderSatList(); satTick(); });
   }
 
   // ---- 衛星清單 UI -------------------------------------------------------
@@ -1113,43 +1336,51 @@
       const badge = st.state === 'loading' ? '<i class="sat-st">⏳</i>'
         : st.state === 'error' ? '<i class="sat-st warn" title="抓不到軌道資料">✗</i>'
         : tle ? `<i class="sat-st ok" title="軌道資料 ${Math.round((Date.now() - tle.at) / 3600000)} 小時前">✓</i>` : '';
-      return `<label class="sat-row"><input type="checkbox" data-sat="${e.id}"${sel.has(e.id) ? ' checked' : ''}>` +
-        `<span class="sat-name">${e.name}</span><b class="sat-grp">${e.group}</b>${badge}</label>`;
+      return `<label class="sat-row"><input type="checkbox" data-sat="${esc(e.id)}"${sel.has(e.id) ? ' checked' : ''}>` +
+        `<span class="sat-name">${esc(e.name)}</span><b class="sat-grp">${esc(e.group)}</b>${badge}</label>`;
     });
-    el.innerHTML = rows.join('');
-    el.querySelectorAll('input[data-sat]').forEach((inp) => {
-      inp.onchange = () => {
-        const id = inp.dataset.sat;
-        let ids = selectedSatIds().filter((x) => x !== id);
-        if (inp.checked) ids.push(id);
-        state.settings.sats = ids;
-        satSelectionChanged();
-      };
-    });
+    setHtml(el, rows.join(''));
+    el.onchange = (e) => {
+      const id = e.target.dataset.sat, ids = selectedSatIds().filter((x) => x !== id);
+      if (e.target.checked) ids.push(id);
+      state.settings.sats = ids;
+      el._html = null;            // 勾選狀態已經被手動改過，一定要重畫（全部取消時會自動留下 ISS）
+      satSelectionChanged();
+    };
   }
 
   // ---- 設定與工具列 ------------------------------------------------------
   function bindControls() {
-    document.getElementById('opt-curv').onchange = (e) => { state.settings.withCurvature = e.target.checked; render(); };
-    document.getElementById('opt-cov').onchange = (e) => { state.settings.showCoverage = e.target.checked; updateCoverage(); };
+    document.getElementById('opt-curv').onchange = (e) => { state.settings.withCurvature = e.target.checked; saveState(); refreshSelected(); };
+    document.getElementById('opt-cov').onchange = (e) => { state.settings.showCoverage = e.target.checked; saveState(); updateCoverage(); };
+
+    // 目標選單
+    const pick = document.getElementById('target-pick');
+    pick.onchange = () => { const id = pick.value; pick.blur(); select(id || null); };
+    pick.onblur = () => renderPanel();              // 開著選單時跳過的更新，現在補上
+    onTap('btn-path', () => scrollPanelTo(document.querySelector('.los-box')));
+    onTap('group-filter', (e) => toggleGroup(e.target.closest('.gf').dataset.g), (e) => !!e.target.closest('.gf'));
 
     // 天文層
     document.getElementById('opt-sky').onchange = (e) => {
       state.settings.showSky = e.target.checked;
       saveState(); skyTicker(); render();
-      if (e.target.checked) { showARTab(); faceBestSky(); }
-      else setSkyHint('');
+      if (e.target.checked) { showTab('view-ar'); faceBestSky(); }
+      else { setSkyHint(''); checkSkyTarget(); }
     };
     document.getElementById('opt-skytime').onchange = (e) => {
       state.settings.skyTime = e.target.value ? new Date(e.target.value).toISOString() : null;
-      saveState(); render();
+      skyTicker(); render();
     };
-    document.getElementById('btn-skynow').onclick = () => {
+    onTap('btn-skynow', () => {
       state.settings.skyTime = null;
       document.getElementById('opt-skytime').value = '';
-      saveState(); render();
+      skyTicker(); render();
+    });
+    document.getElementById('opt-starmag').onchange = (e) => {
+      state.settings.starMag = parseFloat(e.target.value);
+      saveState(); render(); checkSkyTarget();
     };
-    document.getElementById('opt-starmag').onchange = (e) => { state.settings.starMag = parseFloat(e.target.value); saveState(); render(); };
     document.getElementById('opt-constel').onchange = (e) => {
       state.settings.showConstellations = e.target.checked;
       saveState();
@@ -1159,10 +1390,10 @@
         const sky = document.getElementById('opt-sky');
         if (sky) sky.checked = true;
         skyTicker();
-        showARTab();
+        showTab('view-ar');
         faceBestSky();
       }
-      render();
+      render(); checkSkyTarget();
     };
 
     // AR 校正：磁偏角 / 視野
@@ -1184,44 +1415,50 @@
     };
 
     // 山體輪廓
-    document.getElementById('btn-skyline').onclick = () => computeSkyline();
-    document.getElementById('btn-skyline-clear').onclick = () => clearSkyline();
+    onTap('btn-skyline', () => computeSkyline());
+    onTap('btn-skyline-clear', () => clearSkyline());
     document.getElementById('opt-sat').onchange = (e) => {
       state.settings.showSat = e.target.checked;
-      saveState(); satTicker(); render();
-      if (e.target.checked) { showARTab(); }
-      else setSkyHint('');
+      saveState(); satTicker(true); render();
+      if (e.target.checked) showTab('view-ar');
+      else { setSkyHint(''); checkSkyTarget(); }
     };
     // 衛星清單
-    document.getElementById('btn-sat-tw').onclick = () => {
+    onTap('btn-sat-tw', () => {
       state.settings.sats = ['iss', ...Sats.TAIWAN_IDS];
       satSelectionChanged();
       UI.toast(`已加入台灣在軌衛星 ${Sats.TAIWAN_IDS.length} 顆（AR 只會顯示當下在地平線上的）`, 'ok', 4500);
-    };
-    document.getElementById('btn-sat-geo').onclick = () => {
+    });
+    onTap('btn-sat-geo', () => {
       const ids = selectedSatIds();
       Sats.GEO_IDS.forEach((id) => { if (ids.indexOf(id) < 0) ids.push(id); });
       state.settings.sats = ids;
       satSelectionChanged();
       UI.toast('已加入同步衛星（ST-2、向日葵9號、Inmarsat）：固定在天空同一位置，24 小時都看得到方向', 'ok', 5000);
-    };
-    document.getElementById('btn-sat-iss').onclick = () => {
+    });
+    onTap('btn-sat-iss', () => {
       state.settings.sats = ['iss'];
       satSelectionChanged();
-    };
-    const satAdd = () => {
-      const inp = document.getElementById('opt-sat-norad');
-      const n = parseInt(String(inp.value).replace(/\D/g, ''), 10);
-      if (!n) { UI.toast('請輸入 NORAD 編目編號（純數字，如 25544）', 'warn'); return; }
-      const id = 'norad-' + n;
-      const ids = selectedSatIds();
+    });
+    const satInp = document.getElementById('opt-sat-norad');
+    const satAdd = async () => {
+      const n = parseInt(satInp.value.trim(), 10);
+      if (!/^\d{1,9}$/.test(satInp.value.trim()) || !n) {
+        UI.alert('還沒加入', '請輸入衛星的 NORAD 編號，只有數字，例如 25544 是國際太空站。');
+        return;
+      }
+      const id = 'norad-' + n, ids = selectedSatIds();
       if (ids.indexOf(id) < 0) ids.push(id);
       state.settings.sats = ids;
-      inp.value = '';
-      satSelectionChanged();
+      satInp.value = '';
+      await satSelectionChanged();
+      if (Sats.getStatus(id).state === 'error') {
+        UI.alert('抓不到這顆衛星', `查不到 NORAD ${n} 的軌道資料。可能編號打錯、衛星已經不在軌道上，或目前連不上軌道資料服務。`);
+      }
     };
-    document.getElementById('btn-sat-add').onclick = satAdd;
-    document.getElementById('opt-sat-norad').onkeydown = (e) => { if (e.key === 'Enter') satAdd(); };
+    onTap('btn-sat-add', satAdd);
+    satInp.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); satInp.blur(); satAdd(); } };
+    const reselect = () => { reanalyze(); saveState(); refreshSelected(); };
     document.getElementById('opt-freq').onchange = (e) => {
       state.settings.freqMHz = parseFloat(e.target.value) || 145.7;
       reselect();
@@ -1230,85 +1467,21 @@
       state.me.antenna = parseFloat(e.target.value) || 0;
       reselect();
     };
-    const reselect = () => { saveState(); refreshSelected(); };
     document.getElementById('opt-eirp').onchange = (e) => { state.settings.eirpDbm = parseFloat(e.target.value) || 0; reselect(); };
     document.getElementById('opt-rxg').onchange = (e) => { state.settings.rxGainDbi = parseFloat(e.target.value) || 0; reselect(); };
     document.getElementById('opt-sens').onchange = (e) => { state.settings.rxSensDbm = parseFloat(e.target.value) || 0; reselect(); };
 
     // 匯出 / 匯入 / 還原
-    document.getElementById('btn-export').onclick = () => {
-      const data = JSON.stringify({
-        me: state.me, stations: state.stations, markers: state.markers,
-        groups: global.Groups ? Groups.all() : undefined, settings: state.settings,
-      }, null, 2);
-      const blob = new Blob([data], { type: 'application/json' });
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = 'vrmap-stations.json';
-      a.click();
-      URL.revokeObjectURL(a.href);
-    };
+    onTap('btn-export', exportFile);
     const fileInput = document.getElementById('file-import');
-    document.getElementById('btn-import').onclick = () => fileInput.click();
+    onTap('btn-import', () => fileInput.click());
     fileInput.onchange = () => {
       const file = fileInput.files[0];
-      if (!file) return;
-      const reader = new FileReader();
-      reader.onload = () => {
-        try {
-          const d = Parse.parseStations(reader.result, file.name);
-          const nMk = (d.markers || []).length;
-          if ((!d.stations || !d.stations.length) && !nMk) throw new Error('找不到可匯入的站臺或標註');
-          // 檔案自帶群組定義（顏色/名稱）先註冊，資料才會用對顏色
-          if (global.Groups && Array.isArray(d.groups)) {
-            d.groups.forEach((g) => g && g.id && Groups.register(g.id, g.name, g.color));
-          }
-          if (d.mode === 'replace') {
-            if (d.me) { delete state.me.altSrc; Object.assign(state.me, d.me); }
-            state.stations = d.stations || [];
-            state.markers = d.markers || [];
-            if (d.settings) Object.assign(state.settings, d.settings);
-          } else {
-            state.stations = state.stations.concat(d.stations || []); // CSV/GPX 追加
-            if (nMk) state.markers = state.markers.concat(d.markers);
-          }
-          [state.me, ...state.stations, ...state.markers].forEach(adoptAlt);
-          state.analysisById = {};
-          state.altFail.clear();
-          state.skyline = null;
-          saveSkyline();
-          learnGroups();
-          saveState();
-          syncControls();
-          select(null);
-          fillAltitudes(true);      // 檔案裡沒寫海拔的，自動補查
-          if (mapView.focus) mapView.focus(state.me);
-          UI.toast(`已匯入 ${(d.stations || []).length} 個站臺` +
-            (nMk ? `、${nMk} 個標註` : '') +
-            `（${d.mode === 'replace' ? '取代' : '追加'}）`, 'ok');
-        } catch (err) { UI.alert('匯入失敗', err.message); }
-      };
-      reader.readAsText(file);
-      fileInput.value = '';
+      fileInput.value = '';                  // 同一個檔案改過再選一次也要有反應
+      if (file) importFile(file);
     };
-    document.getElementById('btn-reset').onclick = async () => {
-      // 用 UI.confirm：獨立模式（加入主畫面）下內建 confirm 不可靠
-      if (!await UI.confirm('還原為預設資料', '會清除你的站臺、標註與設定變更，此動作無法復原。', '還原', true)) return;
-      try { localStorage.removeItem(LS_KEY); localStorage.removeItem(SKY_KEY); } catch (_) {}
-      state.me = { ...S.me };
-      state.stations = S.stations.map((s) => ({ ...s }));
-      state.peaks = S.peaks.map((p) => ({ ...p }));
-      state.markers = (S.markers || []).map((m) => ({ ...m }));
-      state.analysisById = {};
-      state.altFail.clear();
-      state.skyline = null;
-      state.settings.hiddenGroups = [];
-      syncControls();
-      select(null);
-      fillAltitudes(true);
-    };
-
-    document.getElementById('btn-analyze-all').onclick = () => analyzeAll();
+    onTap('btn-reset', resetAll);
+    onTap('btn-analyze-all', () => analyzeAll());
 
     // 清單點選：委派到外層、用 touchend 直接觸發（iOS 獨立模式的合成 click 不可靠）
     const tgtOf = (e) => (e.target && e.target.closest ? e.target.closest('.tgt') : null);
@@ -1352,30 +1525,129 @@
 
     syncControls();
 
-    // 分頁切換
-    document.querySelectorAll('.tab').forEach((b) => {
-      b.onclick = () => {
-        document.querySelectorAll('.tab').forEach((x) => x.classList.remove('on'));
-        document.querySelectorAll('.view').forEach((x) => x.classList.remove('on'));
-        b.classList.add('on');
-        document.getElementById(b.dataset.view).classList.add('on');
-        if (b.dataset.view === 'view-map') setTimeout(() => mapView.onShown(state.me), 60);
-        else {
-          mapView.hidePick(); mapView.setPickHint(false);      // 離開地圖＝不選了；留著會一直被當成「使用中」
-          if (arView) setTimeout(() => arView.repaint(), 60);
-        }
-      };
-    });
+    document.querySelectorAll('.tab').forEach((b) => onTap(b, () => showTab(b.dataset.view)));
+    global.addEventListener('resize', () => drawProfile(drawn));
+  }
+
+  /** 切換 AR／地圖分頁 */
+  function showTab(id) {
+    document.querySelectorAll('.tab').forEach((x) => x.classList.toggle('on', x.dataset.view === id));
+    document.querySelectorAll('.view').forEach((x) => x.classList.toggle('on', x.id === id));
+    if (id === 'view-map') setTimeout(() => mapView.onShown(state.me), 60);
+    else {
+      mapView.hidePick(); mapView.setPickHint(false);      // 離開地圖＝不選了；留著會一直被當成「使用中」
+      setTimeout(() => arView.repaint(), 60);
+    }
+  }
+
+  // ---- 匯出 / 匯入 / 還原 ------------------------------------------------
+  async function exportFile() {
+    const d = new Date(), pad = (n) => String(n).padStart(2, '0');
+    const name = `塔臺對準儀備份_${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}.json`;
+    const text = JSON.stringify({
+      me: state.me, stations: state.stations, markers: state.markers, groups: ownGroups(), settings: state.settings,
+    }, null, 2);
+    const type = 'application/json';
+    // 手機走系統的分享面板：可以存到「檔案」、傳 LINE 或 Email。加入主畫面的 App 沒有下載列，
+    // 直接下載會不知道檔案跑到哪裡
+    if (arView.touch && navigator.canShare) {
+      try {
+        const files = [new File([text], name, { type })];
+        if (navigator.canShare({ files })) { await navigator.share({ files }); return; }
+      } catch (e) {
+        if (e && e.name === 'AbortError') return;          // 使用者自己取消
+      }
+    }
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([text], { type }));
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);   // 馬上收回的話，有些瀏覽器會存到空檔案
+  }
+
+  async function importFile(file) {
+    let d;
+    try {
+      // 檔案選單沒有限制類型（見 index.html），照片、影片也選得到；大影片整個讀進來會當掉
+      if (/^(image|video|audio)\/|\/pdf$/.test(file.type) || file.size > 20e6) {
+        throw new Error('這不是站臺清單。請選「匯出」存下來的備份檔，或 CSV、GPX 檔。');
+      }
+      d = Parse.parseStations(Parse.decodeText(await file.arrayBuffer()), file.name);
+      if (!d.stations.length && !d.markers.length) throw new Error('檔案裡找不到可以用的站臺或標註，或是座標都讀不出來。');
+    } catch (err) { UI.alert('匯入失敗', err.message); return; }
+
+    let replace = false;
+    if (d.mode === 'replace') {
+      // 以前一律整個換掉，匯入別人給的幾個站臺，自己的就全部不見了
+      const how = await UI.modal({
+        title: '要怎麼匯入？', stack: true, cancelValue: null,
+        body: `檔案裡有 ${d.stations.length} 個站臺、${d.markers.length} 個標註。「全部換掉」會刪除你現在的站臺與標註` +
+          `${d.me || d.settings ? '，我的位置和設定也會換成檔案裡的' : ''}。`,
+        buttons: [{ label: '加到現有資料', value: 'add', kind: 'primary' },
+          { label: '全部換掉（還原備份）', value: 'replace', kind: 'danger' }, { label: '取消', value: null }],
+      });
+      if (!how) return;
+      replace = how === 'replace';
+    }
+    S.upgrade([...d.stations, ...d.markers]);           // 舊備份裡的範例座標也換成正確的，才比得出重複
+    adoptGroups(d.groups);
+    if (replace) {
+      if (d.me) { delete state.me.altSrc; delete state.me.at; Object.assign(state.me, d.me); }
+      if (d.settings) Object.assign(state.settings, Parse.cleanSettings(d.settings, defaults()));
+    }
+    const idsOf = (list) => list.map((x) => x.id), hadMk = replace ? [] : state.markers;
+    const st = Parse.mergePlaces(replace ? [] : state.stations, d.stations, [...reservedIds(), ...idsOf(hadMk)]);
+    const mk = Parse.mergePlaces(hadMk, d.markers, [...reservedIds(), ...idsOf(st.list)]);
+    state.stations = st.list; state.markers = mk.list;
+    [state.me, ...state.stations, ...state.markers].forEach(adoptAlt);
+    // 整份備份自己有記哪些群組要隱藏；其他情況，匯進來的一定要看得到
+    if (!replace || !(d.settings && Array.isArray(d.settings.hiddenGroups))) showGroupsOf([...d.stations, ...d.markers]);
+    reanalyze();
+    state.altFail.clear();
+    dropOldSkyline();
+    saveState();
+    renderSatList();
+    syncControls();
+    if (replace) { state.targetId = null; autoPick(); mapView.focus(state.me); } else refreshSelected();
+    fillAltitudes(true);      // 檔案裡沒寫海拔的，自動補查
+    const n = st.added + mk.added, dup = st.dup + mk.dup;
+    const notes = (dup ? `${dup} 筆本來就有，略過。` : '') + (d.skipped ? `${d.skipped} 筆沒有可用的座標，沒有匯入。` : '');
+    const done = `${replace ? '已換成檔案裡的' : '已加入'} ${st.added} 個站臺${mk.added ? `、${mk.added} 個標註` : ''}`;
+    if (notes || !n) UI.alert(n ? '匯入完成' : '沒有加入任何資料', (n ? done + '。' : '') + notes);
+    else UI.toast(done, 'ok');
+  }
+
+  /** 這些項目的群組若正被隱藏就打開；不然加了也看不到，等於沒反應 */
+  function showGroupsOf(list) {
+    const ids = new Set(list.map(Groups.groupIdOf));
+    state.settings.hiddenGroups = state.settings.hiddenGroups.filter((x) => !ids.has(x));
+  }
+
+  async function resetAll() {
+    if (!await UI.confirm('還原為預設資料', '會清除你的站臺、標註、我的位置與所有設定，此動作無法復原。要留底請先按「匯出」。', '還原', true)) return;
+    try { localStorage.removeItem(LS_KEY); } catch (_) { /* 被停用就沒有東西可刪 */ }
+    state.me = { ...S.me };
+    state.stations = S.stations.map((s) => ({ ...s }));
+    state.peaks = S.peaks.map((p) => ({ ...p }));
+    state.markers = S.markers.map((m) => ({ ...m }));
+    state.settings = defaults();
+    state.targetId = null;
+    reanalyze();
+    state.altFail.clear();
+    satPassCache = {};
+    clearSkyline();
+    clearViewshed();
+    setSkyHint('');
+    renderSatList();
+    syncControls();
+    autoPick();
+    fillAltitudes(true);
   }
 
   // ---- 天空輔助：切到 AR、自動轉向可見天體、提示方向 --------------------
   function setSkyHint(txt) {
     const el = document.getElementById('sky-hint');
     if (el) el.textContent = txt || '';
-  }
-  function showARTab() {
-    const arTab = document.querySelector('.tab[data-view="view-ar"]');
-    if (arTab && !arTab.classList.contains('on')) arTab.click();
   }
   function faceBestSky() {
     if (!state.settings.showSky || !global.Sky || !arView) return;
@@ -1412,11 +1684,9 @@
         lat, lng, alt: null, note: '', custom: true };
     list.push(t);
     mapView.hidePick();           // 從面板新增時，地圖上可能還開著另一個地點的卡片
-    // 它的群組若正被隱藏，加了也看不到，等於沒反應
-    const h = state.settings.hiddenGroups || [], g = global.Groups ? Groups.groupIdOf(t) : null;
-    if (h.indexOf(g) >= 0) state.settings.hiddenGroups = h.filter((x) => x !== g);
+    showGroupsOf([t]);
     saveState();
-    if (opts.fit !== false && mapView.focus) mapView.focus(t);
+    if (opts.fit !== false) mapView.focus(t);
     select(t.id, opts);
     fillAltitudes(true);
     revealEditor();
@@ -1479,8 +1749,7 @@
   }
 
   function pickOnMap() {
-    const tab = document.querySelector('.tab[data-view="view-map"]');
-    if (tab && !tab.classList.contains('on')) tab.click();
+    showTab('view-map');
     mapView.setPickHint(true);
   }
 
@@ -1557,6 +1826,7 @@
       mapView.setPickInfo(p, placeInfo(p, alt));      // 期間點了別處或關掉就不理
     },
     onPickAdd: (kind, lat, lng) => addPlace(kind, lat, lng, { fit: false }),
+    onViewshedClear: () => clearViewshed(),
   };
 
   function init() {
@@ -1571,23 +1841,24 @@
         throw new Error('Leaflet 未載入');
       }
     } catch (err) {
-      mapView = { render() {}, drawPath() {}, clearPath() {}, setCoverage() {}, setViewshed() {}, setSatellite() {},
+      mapView = { render() {}, drawPath() {}, clearPath() {}, cancelFit() {}, setCoverage() {}, setViewshed() {},
         setSatellites() {}, setHeading() {}, setFollow() {}, setTargetLine() {}, follow: false,
         showPick() {}, hidePick() {}, setPickInfo() {}, setPickHint() {}, picking: false,
         focus() {}, onShown() {}, map: { invalidateSize() {} } };
       const el = document.getElementById('map');
-      if (el) el.innerHTML = `<div class="map-fallback">⚠️ 地圖元件未載入（${err.message}）<br>AR 視角與路徑分析仍可使用。</div>`;
+      if (el) el.innerHTML = `<div class="map-fallback">⚠️ 地圖元件未載入（${esc(err.message)}）<br>AR 視角與路徑分析仍可使用。</div>`;
     }
     arView = new ARView('view-ar', handlers);
     renderSatList();
-    if (state.settings.hfov && state.settings.hfov !== 70) arView.setBaseFov(state.settings.hfov);
+    arView.render(state);          // 先把資料交給 AR，後面各處都會用到它
     bindControls();
     render();
     // 舊版留下的「海拔 0」與還沒查到的，開啟時補查；連線恢復、回到 App 時再試
     fillAltitudes(true);
     const retry = () => {
       fillAltitudes(true);
-      if (state.selectedId && !state.analysisById[state.selectedId]) refreshSelected();   // 上次沒網路、分析失敗的
+      if (findEntity(state.selectedId) && !state.analysisById[state.selectedId]) refreshSelected();   // 上次沒網路、分析失敗的
+      else renderPanel();                                     // 「幾小時前的位置」這種提醒會隨時間變
     };
     global.addEventListener('online', retry);
     document.addEventListener('visibilitychange', () => { if (!document.hidden) retry(); });
@@ -1601,9 +1872,7 @@
         : `<span class="warn">◐ 沿用的是舊版山體輪廓（較粗略，遠山會偏矮）。` +
           `請按「畫出輪廓」重算一次。</span>`;
     }
-    // 預設選第一個站臺展示；跳過就在自己位置上的（沒有方向可對準）
-    const first = state.stations.find((s) => Geo.distance(state.me, s) >= Geo.SAME_PLACE_M) || state.stations[0];
-    if (first) select(first.id);
+    autoPick();
 
     // 自動更新：使用中（羅盤、相機、對話框、打字）不打斷，只顯示提示列
     if (global.Updater) {

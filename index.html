@@ -10,7 +10,7 @@
   <meta name="theme-color" content="#0b2545" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black" />
   <meta name="apple-mobile-web-app-title" content="塔臺對準儀" />
   <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
   <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png" />
@@ -47,6 +47,13 @@
         <div id="me-warn" class="me-warn"></div>
       </div>
 
+      <div class="aim-box">
+        <label class="aim-pick">🎯 目標<select id="target-pick"></select></label>
+        <div id="aim-hint" class="aim-hint"></div>
+        <div class="aim-row"><span id="aim-path" class="aim-path"></span>
+          <button id="btn-path" class="mini2" hidden>看剖面圖</button></div>
+      </div>
+
       <div class="add-box">
         <div class="add-title">➕ 新增站臺／標註</div>
         <div class="paste-row">
@@ -65,10 +72,11 @@
       </div>
 
       <div class="data-btns">
-        <button id="btn-export" title="匯出站臺資料 JSON">匯出</button>
-        <button id="btn-import" title="匯入站臺資料 JSON／CSV／GPX">匯入</button>
+        <button id="btn-export" title="把站臺、標註、設定存成一個檔案">匯出</button>
+        <button id="btn-import" title="匯入備份檔（JSON），或 CSV／GPX 的站臺清單">匯入</button>
         <button id="btn-reset" title="還原為預設資料">還原預設</button>
-        <input id="file-import" type="file" accept=".json,.csv,.tsv,.gpx,application/json,text/csv" hidden />
+        <!-- 不要加 accept：iOS 不認得 .gpx 之類的副檔名，會變成灰色選不到 -->
+        <input id="file-import" type="file" hidden />
       </div>
 
       <div class="grp-box">
@@ -91,7 +99,7 @@
           <input id="opt-ant" type="number" value="3" min="0" max="100" step="1" />
         </label>
         <label class="chk"><input id="opt-curv" type="checkbox" checked /> 地球曲率</label>
-        <label class="chk"><input id="opt-cov" type="checkbox" /> 涵蓋範圍</label>
+        <label class="chk"><input id="opt-cov" type="checkbox" /> 視距圈（不計地形）</label>
         <label class="chk"><input id="opt-sky" type="checkbox" /> 🌌 天空</label>
         <label class="chk"><input id="opt-sat" type="checkbox" /> 🛰 衛星</label>
       </div>
@@ -169,7 +177,6 @@
 
       <div class="los-box">
         <div class="los-title">路徑分析</div>
-        <div id="aim-hint" class="aim-hint"></div>
         <div id="los-status" class="los-status">選一個站臺開始…</div>
         <canvas id="profile" class="profile"></canvas>
         <div class="legend">

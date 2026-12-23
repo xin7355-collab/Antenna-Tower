@@ -26,6 +26,7 @@
   // 可抬頭/低頭的範圍。上限必須到 90°（天頂）——星座常在 60° 以上
   // （獵戶座可到 70 幾度），上限訂在 60° 的話手機根本轉不過去。
   const PITCH_MAX = 90, PITCH_MIN = -60;
+  const RING = 12;            // 瞄準圈半徑（含線寬、留白），選中的標籤要往上讓這麼多
   const clampPitch = (p) => Math.max(PITCH_MIN, Math.min(PITCH_MAX, p));
 
   /**
@@ -40,6 +41,9 @@
     }
     return w;
   }
+
+  /** 名稱、備註可能是別人檔案裡的，寫進 HTML 前一律跳脫 */
+  const esc = (s) => (global.UI && UI.esc ? UI.esc(s) : String(s == null ? '' : s));
 
   /** 角度取一位小數；把 -0.04 之類的寫成 0.0 而不是 -0.0 */
   const deg1 = (v) => (Math.round(v * 10) / 10 + 0).toFixed(1);
@@ -143,6 +147,8 @@
       this._paintPending = false;  // rAF 節流用
       this._skyCache = null;       // 天文計算快取（見 _skyData）
       this._camBusy = false;       // 相機開關進行中，擋掉重複點擊
+      // 用手指操作的裝置才有羅盤可開；桌機不提示
+      this.touch = !!(global.matchMedia && matchMedia('(pointer: coarse)').matches);
       this._build();
     }
 
@@ -274,6 +280,31 @@
       // 串流尺寸要等 metadata 才知道；轉向時串流也可能換成橫的
       this.$cam.addEventListener('loadedmetadata', () => { this._applyCamFov(); this._paint(); });
       this.$cam.addEventListener('resize', () => { this._applyCamFov(); this._paint(); });
+      document.addEventListener('visibilitychange', () => { if (!document.hidden) this._resume(); });
+    }
+
+    /** 從背景回到 App：相機常停在最後一格，或已經被系統關掉；螢幕恆亮也要重新申請 */
+    async _resume() {
+      this._keepAwake();
+      if (!this.camOn || this._camBusy) return;
+      const s = this.$cam.srcObject, tr = s && s.getVideoTracks && s.getVideoTracks()[0];
+      if (!tr || tr.readyState === 'ended') { this._stopCamera(); await this.toggleCamera(); return; }
+      try { await this.$cam.play(); } catch (_) { /* 本來就在播 */ }
+    }
+
+    /** 羅盤或相機開著時別讓螢幕自動變暗、上鎖；裝置不支援或不准就算了 */
+    async _keepAwake() {
+      if (this._wakeBusy || !navigator.wakeLock) return;
+      const want = () => (this.usingSensor || this.camOn) && !document.hidden;
+      const on = want(), held = !!this._wake && !this._wake.released;
+      if (on === held) return;
+      this._wakeBusy = true;
+      try {
+        if (held) { await this._wake.release(); this._wake = null; }
+        else this._wake = await navigator.wakeLock.request('screen');
+      } catch (_) { this._wake = null; }
+      this._wakeBusy = false;
+      if (want() !== on) this._keepAwake();      // 等待期間又被開或關了
     }
 
     /** 供外部（切回 AR 分頁時）重新繪製 */
@@ -445,8 +476,8 @@
             typeof DeviceOrientationEvent.requestPermission === 'function') {
           const p = await DeviceOrientationEvent.requestPermission();
           if (p !== 'granted') {
-            const msg = '沒有取得「動作與方向」的權限。請完全關閉本 App 再重新開啟，按「羅盤」後選「允許」；' +
-              '若沒有跳出詢問，請到 設定 → Safari → 動作與方向存取 開啟。';
+            const msg = '沒有取得「動作與方向」的權限。請把本 App 完全關閉（從多工畫面往上滑掉）再打開，' +
+              '按「羅盤」後在跳出的詢問選「允許」。';
             if (global.UI && UI.alert) UI.alert('無法開啟羅盤', msg); else notify(msg, 'warn', 6000);
             return;
           }
@@ -605,6 +636,7 @@
 
     /** 讓控制列按鈕反映目前狀態（開著的用實心底色標示） */
     _syncControlState() {
+      this._keepAwake();
       if (this.$sensorBtn) {
         this.$sensorBtn.classList.toggle('on', !!this.usingSensor);
         this.$sensorBtn.textContent = this.usingSensor ? '🧭 羅盤開' : '🧭 羅盤';
@@ -635,11 +667,11 @@
       const targets = (this._placed || []).filter((c) => c.kind !== 'sky-con');
       // 先看有沒有直接點在標籤框內（標籤錨點在底部中央，往上約 40px）
       let hit = targets.find((c) =>
-        Math.abs(x - c.xl) <= c.w / 2 + 6 && y <= c.y + 8 && y >= c.y - 46);
+        Math.abs(x - c.xl) <= c.w / 2 + 6 && y <= c.b + 8 && y >= c.b - 46);
       if (!hit) {
         let bd = Infinity;
         targets.forEach((c) => {
-          const d = Math.hypot(c.xl - x, (c.y - 20) - y);
+          const d = Math.hypot(c.xl - x, (c.b - 20) - y);
           if (d < bd) { bd = d; hit = c; }
         });
         if (bd > 70) hit = null;
@@ -728,7 +760,7 @@
         const behind = known && canHide && E.skylineHides(sl, brg, dist,
           Geo.elevationAngle(sl.obsAlt, tgtTop, dist, true, K_DISPLAY)) === true;
         const sub = isMarker
-          ? `${Geo.fmtDistance(dist)}${t.note ? ' · ' + t.note : ''}`
+          ? `${Geo.fmtDistance(dist)}${t.note ? ' · ' + [...t.note].slice(0, 14).join('') + (t.note.length > 14 ? '…' : '') : ''}`
           : `${known ? Math.round(tgtTop) + ' m' : this._altPending(t)} · ${Geo.fmtDistance(dist)}`;
         cand.push({
           id: t.id, name: (isMarker && t.icon ? t.icon + ' ' : '') + t.name,
@@ -818,19 +850,19 @@
         // 依標籤自己的寬度夾進畫面：固定邊距的話，長的說明文字會被切掉一截
         const half = Math.min(c.w / 2 + 4, W / 2);
         c.xl = Math.max(half, Math.min(W - half, c.x));
+        c.b = c.selected ? c.y - RING : c.y;      // 標籤下緣：選中的要讓開瞄準圈，不然第二行會被蓋住
       });
       // HUD、方向箭頭、按鈕也佔位置：標籤壓在底下只露半截反而看不懂，乾脆不畫。
       // HUD 要先畫好才知道它佔多大。
-      const selTgt = [...st.stations, ...st.peaks, ...(st.markers || [])].find((t) => t.id === st.selectedId);
       this._blocks = [];
-      this._paintAimHud(selTgt, me, st, proj);
+      this._paintAimHud(this._aimOf(st, me), proj);
       const covered = (c) => this._blocks.some((b) =>
-        c.xl + c.w / 2 > b.l && c.xl - c.w / 2 < b.r && c.y + 2 > b.t && c.y - 42 < b.b);
+        c.xl + c.w / 2 > b.l && c.xl - c.w / 2 < b.r && c.b + 2 > b.t && c.b - 42 < b.b);
       const placed = [];
       cand.sort((a, b) => b.prio - a.prio).forEach((c) => {
         if (!c.selected && covered(c)) return;
         const hit = placed.some((p) =>
-          Math.abs(p.xl - c.xl) < (p.w + c.w) / 2 && Math.abs(p.y - c.y) < 40);
+          Math.abs(p.xl - c.xl) < (p.w + c.w) / 2 && Math.abs(p.b - c.b) < 40);
         if (!c.selected && hit) return;
         placed.push(c);
         if (c.selected) aim = c;
@@ -855,13 +887,13 @@
         // 被山擋住的目標：標籤就放在它真正的方向上（落在山體裡、半透明），
         // 不畫引線 —— 引線是「從稜線往上指到目標」，對它不成立。
         const stick = c.stick && !c.behind
-          ? `<i class="arlbl-stick" style="height:${len.toFixed(1)}px;` +
+          ? `<i class="arlbl-stick" style="height:${len.toFixed(1)}px;top:calc(100% + ${c.y - c.b}px);` +
             `left:calc(50% + ${dx}px);transform:rotate(${ang.toFixed(2)}deg);background:${c.gcolor || 'rgba(255,255,255,.55)'}"></i>`
           : '';
         // 群組色點：站臺的「通/繞/擋」用名稱顏色表示，群組則用這個色點區分
         const dot = c.gcolor ? `<i class="arlbl-dot" style="background:${c.gcolor}"></i>` : '';
-        return `<div class="${cls}" style="left:${xl}px;top:${c.y}px" data-id="${c.id}">` +
-          `<span class="arlbl-name">${dot}${c.name}</span><span class="arlbl-sub">${c.sub}</span>${stick}</div>`;
+        return `<div class="${cls}" style="left:${xl}px;top:${c.b}px" data-id="${esc(c.id)}">` +
+          `<span class="arlbl-name">${dot}${esc(c.name)}</span><span class="arlbl-sub">${esc(c.sub)}</span>${stick}</div>`;
       });
 
       this.$labels.innerHTML = html.join('');
@@ -870,45 +902,73 @@
       this._paintAim(aim, W, H);
     }
 
+    /** 選取中的天體或衛星，{ name, az, alt }；該圖層沒開、或還沒有資料就回傳 null */
+    skyTarget(id) {
+      const st = this.state;
+      if (!st || !id) return null;
+      return (st.satellites || []).find((o) => o.id === id) ||
+        (st.settings.showSky && global.Sky && this._skyData(st, st.me).objs.find((o) => o.id === id)) || null;
+    }
+
+    /**
+     * 目前要對準的東西，地面目標和天體整理成同一種格式：
+     * { id, name, az, el, dist, pending }。el = null 代表海拔還不知道（原因寫在 pending）
+     */
+    _aimOf(st, me) {
+      const id = st.selectedId;
+      const t = id && [...st.stations, ...st.peaks, ...(st.markers || [])].find((x) => x.id === id);
+      if (!t) {
+        const o = this.skyTarget(id);
+        return o ? { id, name: o.name, az: o.az, el: o.alt, dist: null, sky: true } : null;
+      }
+      const dist = Geo.distance(me, t);
+      // 任一方海拔還不知道：仰角算不出來，只引導方位，也不能說「已對準」
+      const known = Geo.altKnown(t) && Geo.altKnown(me);
+      return {
+        id, name: t.name, az: Geo.bearing(me, t), dist,
+        el: known ? Geo.elevationAngle(me.alt + (me.antenna || 0), Geo.targetTopAlt(t, st.settings.tgtAntenna),
+          dist, st.settings.withCurvature, K_DISPLAY) : null,
+        pending: known ? '' : this._altPending(Geo.altKnown(t) ? me : t),
+      };
+    }
+
     // 對準 HUD：把手機當成天線對準器，即時比對「目前朝向」與「目標仰角/方位」
-    _paintAimHud(target, me, st, proj) {
+    _paintAimHud(aim, proj) {
       const W = this.root.clientWidth, H = this.root.clientHeight;
-      if (!target) {
+      const status = this._sensorNote(!!aim), on = this.usingSensor;
+      const layout = [W, H, on, this.camOn, this.isFullscreen, status];     // 會影響版面大小的條件
+      if (!aim && !status) {
         this.$aimhud.style.display = 'none'; this.$dir.style.display = 'none';
-        this._blocks.push(this._arrowBand(H, [W, H, 'none'].join('|')).ctl);
+        this._blocks.push(this._arrowBand(H, [...layout, 'none'].join('|')).ctl);
         return;
       }
-      const brg = Geo.bearing(me, target);
-      const dist = Geo.distance(me, target);
-      const status = this._sensorNote();
+      const show = (html, key) => {
+        this.$aimhud.style.display = 'block';
+        this.$aimhud.innerHTML = html + status;
+        const b = this._arrowBand(H, [...layout, ...key].join('|'));
+        this._blocks.push(b.hud, b.ctl);
+        return b;
+      };
+      if (!aim) { this.$dir.style.display = 'none'; show('', ['note']); return; }
+      const name = esc(aim.name);
       // 目標就在我的位置上：沒有「哪個方向」可言。硬算會變成方位 0°、仰角 90°，
       // 叫人對著天頂轉，看起來就像羅盤壞掉。
-      if (dist < Geo.SAME_PLACE_M) {
+      if (aim.dist != null && aim.dist < Geo.SAME_PLACE_M) {
         this.$dir.style.display = 'none';
-        this.$aimhud.style.display = 'block';
-        this.$aimhud.innerHTML =
-          `<div class="hud-name">📍 ${target.name} 就在你的位置</div>` +
-          `<div class="hud-row">手機朝向 <b>${Math.round(this.heading) % 360}° ${Geo.compass8(this.heading)}</b>` +
-          `　仰角 <b>${deg1(this.pitch)}°</b></div>` +
-          `<div class="hud-note">沒有方向可以對準，請點選其他站臺或山峰</div>` + status;
-        const b = this._arrowBand(H, [W, H, target.id, target.name, 'here', status.length].join('|'));
-        this._blocks.push(b.hud, b.ctl);
+        show(`<div class="hud-name">📍 ${name} 就在你的位置</div>` +
+          (on ? `<div class="hud-row">手機朝向 <b>${Math.round(this.heading) % 360}° ${Geo.compass8(this.heading)}</b>` +
+            `　仰角 <b>${deg1(this.pitch)}°</b></div>` : '') +
+          `<div class="hud-note">沒有方向可以對準，請點選其他站臺或山峰</div>`, [aim.id, aim.name, 'here']);
         return;
       }
-      const obsAlt = (me.alt || 0) + (me.antenna || 0);
-      // 任一方海拔還不知道：仰角算不出來，只引導方位，也不能說「已對準」
-      const known = Geo.altKnown(target) && Geo.altKnown(me);
-      const elev = known
-        ? Geo.elevationAngle(obsAlt, Geo.targetTopAlt(target, st.settings.tgtAntenna), dist, st.settings.withCurvature, K_DISPLAY)
-        : this.pitch;
-      const dAz = ((brg - this.heading + 540) % 360) - 180; // 正=目標在右
-      const dEl = elev - this.pitch;                          // 正=需抬高
-      const azOK = Math.abs(dAz) <= 3, elOK = known && Math.abs(dEl) <= 1;
-      const elMsg = !known ? this._altPending(Geo.altKnown(target) ? me : target)
-        : elOK ? '✅ 對準' : (dEl > 0 ? '抬高 ▲ ' + Math.abs(dEl).toFixed(1) + '°' : '壓低 ▼ ' + Math.abs(dEl).toFixed(1) + '°');
-      const azMsg = azOK ? '✅ 對準' : (dAz > 0 ? '右轉 ▶ ' + Math.abs(Math.round(dAz)) + '°' : '左轉 ◀ ' + Math.abs(Math.round(dAz)) + '°');
+      const known = aim.el != null, el = known ? aim.el : this.pitch;
+      const dAz = ((aim.az - this.heading + 540) % 360) - 180; // 正=目標在右
+      const dEl = el - this.pitch;                             // 正=需抬高
+      // 沒開羅盤時，畫面朝向是模擬的，跟手機真正指的方向無關，絕不可以說「對準」
+      const azOK = on && Math.abs(dAz) <= 3, elOK = on && known && Math.abs(dEl) <= 1;
+      const locked = azOK && elOK;
       // 目標在螢幕上的方向向量（右、下為正），用來畫指向箭頭
-      const pt = proj ? proj(brg, elev) : { front: false };
+      const pt = proj ? proj(aim.az, el) : { front: false };
       let vx, vy;
       if (pt.front) { vx = pt.x - W / 2; vy = pt.y - H / 2; }
       else {
@@ -924,28 +984,33 @@
         vy = y0 * Math.cos(rr) - x0 * Math.sin(rr);
       }
       const theta = Math.atan2(vy, vx) * 180 / Math.PI;      // 0°=右、90°=下
-      const arrowRot = theta + 90;                            // 箭頭圖預設朝上
-      const locked = azOK && elOK;
       const offscreen = Math.abs(vx) > W / 2 - 24 || Math.abs(vy) > H / 2 - 24;
-      const hudArrow = locked ? '<span class="hud-arrow ok">●</span>'
-        : `<svg class="hud-arrow" viewBox="-12 -12 24 24" style="transform:rotate(${arrowRot.toFixed(1)}deg)">` +
-          `<path d="M0 -10 L7 4 L2 2 L2 10 L-2 10 L-2 2 L-7 4 Z" fill="#ffd36b" stroke="#1a1200" stroke-width="1"/></svg>`;
-
-      this.$aimhud.style.display = 'block';
-      this.$aimhud.innerHTML =
-        `<div class="hud-name">${hudArrow}🎯 ${target.name} · ${Geo.fmtDistance(dist)}</div>` +
-        `<div class="hud-row ${elOK ? 'hud-ok' : ''}"><span class="hud-k">仰角</span>` +
-        `目前 <b>${deg1(this.pitch)}°</b> → 目標 <b>${known ? deg1(elev) + '°' : '—'}</b>` +
-        `<span class="hud-d">${elMsg}</span></div>` +
-        `<div class="hud-row ${azOK ? 'hud-ok' : ''}"><span class="hud-k">方位</span>` +
-        `目前 <b>${Math.round(this.heading) % 360}°</b> → 目標 <b>${Math.round(brg) % 360}° ${Geo.compass8(brg)}</b>` +
-        `<span class="hud-d">${azMsg}</span></div>` +
-        (azOK && elOK ? `<div class="hud-locked">🔒 已對準目標！</div>` : '') +
-        status;
-      const key = [W, H, target.id, target.name, this.usingSensor, this.isFullscreen, locked, status.length].join('|');
-      const band = this._arrowBand(H, key);
-      this._blocks.push(band.hud, band.ctl);
-      this._paintDirArrow(target, offscreen && !locked, theta, W, H, dAz, dEl, band);
+      const to = `${Math.round(aim.az) % 360}° ${Geo.compass8(aim.az)}`;
+      const far = aim.dist != null ? ` · ${Geo.fmtDistance(aim.dist)}` : '';
+      const low = aim.sky && el < 0 ? '<div class="hud-note">現在在地平線下，看不到</div>' : '';
+      let html;
+      if (!on) {
+        html = `<div class="hud-name">🎯 ${name}${far}</div>` +
+          `<div class="hud-row">方位 <b>${to}</b>　仰角 <b>${known ? deg1(el) + '°' : aim.pending}</b></div>`;
+      } else {
+        const elMsg = !known ? aim.pending
+          : elOK ? '✅ 對準' : (dEl > 0 ? '抬高 ▲ ' : '壓低 ▼ ') + Math.abs(dEl).toFixed(1) + '°';
+        const azMsg = azOK ? '✅ 對準' : (dAz > 0 ? '右轉 ▶ ' : '左轉 ◀ ') + Math.abs(Math.round(dAz)) + '°';
+        const arrow = locked ? '<span class="hud-arrow ok">●</span>'       // 箭頭圖預設朝上，所以 +90
+          : `<svg class="hud-arrow" viewBox="-12 -12 24 24" style="transform:rotate(${(theta + 90).toFixed(1)}deg)">` +
+            `<path d="M0 -10 L7 4 L2 2 L2 10 L-2 10 L-2 2 L-7 4 Z" fill="#ffd36b" stroke="#1a1200" stroke-width="1"/></svg>`;
+        html = `<div class="hud-name">${arrow}🎯 ${name}${far}</div>` +
+          `<div class="hud-row ${elOK ? 'hud-ok' : ''}"><span class="hud-k">仰角</span>` +
+          `目前 <b>${deg1(this.pitch)}°</b> → 目標 <b>${known ? deg1(el) + '°' : '—'}</b>` +
+          `<span class="hud-d">${elMsg}</span></div>` +
+          `<div class="hud-row ${azOK ? 'hud-ok' : ''}"><span class="hud-k">方位</span>` +
+          `目前 <b>${Math.round(this.heading) % 360}°</b> → 目標 <b>${to}</b>` +
+          `<span class="hud-d">${azMsg}</span></div>` +
+          (locked ? '<div class="hud-locked">🔒 已對準目標！</div>' : '');
+      }
+      const band = show(html + low, [aim.id, aim.name, known, locked, !!low]);
+      // 相機開著、羅盤沒開：畫面是實景、朝向卻是模擬的，箭頭指的方向沒有意義
+      this._paintDirArrow(aim, offscreen && !locked && (on || !this.camOn), theta, W, H, dAz, known ? dEl : 0, band);
     }
 
     /** 還不知道海拔時的字樣（state.altFail 由 app.js 的補查流程維護） */
@@ -954,11 +1019,13 @@
       return (t.type === 'me' ? '你的' : '') + (f && f.has(t.id) ? '海拔未知' : '海拔查詢中');
     }
 
-    /** HUD 底部的一行說明：目前的方位可不可以相信 */
-    _sensorNote() {
+    /** HUD 底部的一行說明：目前的方位可不可以相信。hasAim：有沒有選目標 */
+    _sensorNote(hasAim) {
       let t = '', warn = true;
-      if (!this.usingSensor) { t = '桌機為模擬值；手機請按 🧭 羅盤，「目前」才是手機真實朝向'; warn = false; }
-      else if (!this._gotOrient) t = '等待感測器資料…';
+      if (!this.usingSensor) {
+        if (this.camOn) t = '⚠ 羅盤還沒開，標籤不會對到實景，請按 🧭 羅盤';
+        else if (hasAim && this.touch) { t = '按 🧭 羅盤，就會帶你轉過去'; warn = false; }
+      } else if (!this._gotOrient) t = '等待感測器資料…';
       else if (this._relative) t = '⚠ 此裝置沒有電子羅盤，方位僅供參考';
       else if (!this.tracker.calibrated) t = '🧭 尋找北方中…請把手機放平一下再舉起';
       else if (this.tracker.poor) {
@@ -1012,7 +1079,7 @@
         `<svg class="ar-dir-arrow" viewBox="-30 -30 60 60" style="transform:rotate(${(theta + 90).toFixed(1)}deg)">` +
         `<circle r="27" fill="rgba(8,12,20,.6)" stroke="#ffd36b" stroke-width="2"/>` +
         `<path d="M0 -20 L13 2 L4 0 L4 18 L-4 18 L-4 0 L-13 2 Z" fill="#ffd36b"/></svg>` +
-        `<div class="ar-dir-txt" style="transform:translateX(${shift.toFixed(1)}px)">${target.name}<br>${hint}</div>`;
+        `<div class="ar-dir-txt" style="transform:translateX(${shift.toFixed(1)}px)">${esc(target.name)}<br>${hint}</div>`;
     }
 
     _paintCompass(proj, W, H) {
@@ -1038,7 +1105,7 @@
       this.$aim.innerHTML =
         `<line x1="${W / 2}" y1="${H}" x2="${aim.x}" y2="${aim.y}" stroke="${color}" stroke-width="3"/>` +
         `<circle cx="${aim.x}" cy="${aim.y}" r="8" fill="none" stroke="${color}" stroke-width="3"/>`;
-      this.$readout.innerHTML = aim.readout ? aim.readout() : `<div class="ro-name">${aim.name}</div>`;
+      this.$readout.innerHTML = aim.readout();
     }
 
     _geoReadout(t, dist, brg, elev, blocked, behind) {
@@ -1052,13 +1119,13 @@
       const altTxt = !known ? this._altPending(t) : Geo.usesTrueAlt(t)
         ? `真實高度：${Math.round(top).toLocaleString()} m`
         : `海拔：${Math.round(top).toLocaleString()} m`;
-      const grp = global.Groups ? Groups.nameOf(t) : '';
+      const grp = global.Groups ? esc(Groups.nameOf(t)) : '';
       const meta = (grp ? `<div class="ro-line ro-meta">群組：${grp}` +
-        (t.type === 'marker' && t.note ? `　${t.note}` : '') + '</div>' : '');
+        (t.type === 'marker' && t.note ? `　${esc(t.note)}` : '') + '</div>' : '');
       // 畫面矮（手機直拿、下方有面板）時，名稱、距離、方位、仰角上方 HUD 都有了，
       // 再寫一次只會疊在畫面中央的標籤與刻度上；只留 HUD 沒有的資訊
       if (this.root.clientHeight < 480) return los + `<div class="ro-line">${altTxt}${grp ? '　群組：' + grp : ''}</div>`;
-      return `<div class="ro-name">${(t.type === 'marker' && t.icon ? t.icon + ' ' : '')}${t.name}</div>` +
+      return `<div class="ro-name">${esc((t.type === 'marker' && t.icon ? t.icon + ' ' : '') + t.name)}</div>` +
         `<div class="ro-line">${altTxt}　距離：${Geo.fmtDistance(dist)}</div>` +
         `<div class="ro-line">方位：${Math.round(brg)}° ${Geo.compass8(brg)}　仰角：${known ? elev.toFixed(1) + '°' : '—'}</div>` +
         los + meta;
@@ -1069,9 +1136,11 @@
       const extra = (o.type === 'moon' && o.illum != null) ? `　照明 ${Math.round(o.illum * 100)}%`
         : (o.type === 'sat' && o.rangeKm != null) ? `　距離 ${Math.round(o.rangeKm)} km`
         : (o.mag != null ? `　星等 ${o.mag}` : '');
-      return `<div class="ro-name">${o.name}</div>` +
+      const kind = `<div class="ro-line">天體：${typeName}${extra}</div>`;
+      if (this.root.clientHeight < 480) return kind;       // 名稱、方位、仰角 HUD 都有了
+      return `<div class="ro-name">${esc(o.name)}</div>` +
         `<div class="ro-line">方位：${Math.round(o.az)}° ${Geo.compass8(o.az)}　仰角：${o.alt.toFixed(1)}°</div>` +
-        `<div class="ro-line">天體：${typeName}${extra}</div>`;
+        kind;
     }
 
     /**

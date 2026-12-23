@@ -2,16 +2,18 @@
  * parse.js — 匯入資料解析（JSON / CSV / GPX）
  * ------------------------------------------------------------------
  * 純字串處理，無外部相依，可獨立測試。
- * parseStations(text, filename) 依副檔名/內容判斷格式，回傳
- *   { stations:[...], me?, settings?, mode:'replace'|'append' }
- * JSON（完整狀態）→ replace；CSV/GPX（站臺清單）→ append。
+ *   decodeText(位元組) → 文字（UTF-8／UTF-16／Big5）
+ *   parseStations(文字, 檔名) → { stations, markers, me?, settings?, groups?, mode, skipped }
+ *     mode：'replace' = JSON 備份（可以整個換掉）、'append' = CSV/GPX 清單（只能加進去）
+ *   mergePlaces(現有, 新增) → 併起來，重複的略過
+ * 檔案可能是別人給的或手改過的：每一筆都先整理成 App 認得的樣子，壞的丟掉並計數。
  */
 (function (global) {
   'use strict';
 
-  /** 讀數字；空白或不是數字回傳 null（代表「不知道」） */
+  /** 讀數字；空白或不是數字回傳 null（代表「不知道」）。Excel 會存成 3,952，直接讀會變成 3 */
   function numOrNull(v) {
-    const n = parseFloat(v);
+    const n = parseFloat(String(v).replace(/(\d),(?=\d{3}(?!\d))/g, '$1'));
     return isFinite(n) ? n : null;
   }
 
@@ -19,15 +21,62 @@
     return `${prefix}-${i}-${Math.round(lat * 1e4)}`;
   }
 
-  // CSV / TSV：首列為欄名，欄名支援中英對照。
-  // 回傳 { stations, markers }：type 欄寫「標註/marker」的列會歸到 markers。
+  /**
+   * 檔案位元組 → 文字。中文版 Excel 存的「CSV（逗號分隔）」是 Big5，直接當 UTF-8 讀
+   * 中文會全部變成亂碼。不合 UTF-8 規則的才當 Big5，兩者幾乎不會弄混。
+   */
+  function decodeText(buf) {
+    const b = new Uint8Array(buf);
+    if (b[0] === 0xff && b[1] === 0xfe) return new TextDecoder('utf-16le').decode(b);
+    if (b[0] === 0xfe && b[1] === 0xff) return new TextDecoder('utf-16be').decode(b);
+    try { return new TextDecoder('utf-8', { fatal: true }).decode(b); }
+    catch (_) { return new TextDecoder('big5').decode(b); }
+  }
+
+  /** 拆成一列列的欄位；引號裡可以有逗號和換行，連續兩個引號代表一個引號 */
+  function splitRows(text, delim) {
+    const rows = [];
+    let row = [], cell = '', quoted = false;
+    const endCell = () => { row.push(cell.trim()); cell = ''; };
+    const endRow = () => { endCell(); if (row.some((c) => c)) rows.push(row); row = []; };
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (quoted) {
+        if (c !== '"') cell += c;
+        else if (text[i + 1] === '"') { cell += '"'; i++; }
+        else quoted = false;
+      } else if (c === '"' && !cell.trim()) { quoted = true; cell = ''; }   // 欄位中間的 " 是「秒」，不是引號
+      else if (c === delim) endCell();
+      else if (c === '\n' || c === '\r') endRow();
+      else cell += c;
+    }
+    endRow();
+    return rows;
+  }
+
+  /**
+   * 經緯度欄位：小數直接讀，度分秒要換算（parseFloat 會把 23°28'12" 讀成 23）。
+   * 看不懂就回傳 null，不可以猜：一格塞了兩個數字、夾了別的字、經緯度填反欄位，都不收。
+   */
+  const coordNum = (v, axis) => {
+    const s = String(v == null ? '' : v).trim().replace(/^([-+]?\d+),(\d+)$/, '$1.$2');    // 有些國家用逗號當小數點
+    if (/^[-+]?(\d+\.?\d*|\.\d+)$/.test(s)) return parseFloat(s);
+    const { list, free } = components(normCoord(s)), c = list[0];
+    if (list.length !== 1 || free || (c.axis && c.axis !== axis)) return null;
+    return c.unit || c.hemi || c.n !== 2 ? c.v : null;       // 只有「23 28」分不出是度分還是打錯小數點
+  };
+  const pairOf = (lat, lng) => (lat == null || lng == null ? null : clampLL(lat, lng));
+
+  // CSV / TSV：首列為欄名，欄名支援中英對照，「海拔(m)」這種帶單位的也認得。
+  // 回傳 { stations, markers, skipped }：type 欄寫「標註/marker」的列會歸到 markers。
   function parseCSV(text) {
-    const lines = text.split(/\r?\n/).filter((l) => l.trim());
-    if (!lines.length) return { stations: [], markers: [] };
-    const delim = lines[0].includes('\t') ? '\t' : ',';
-    const header = lines[0].split(delim).map((h) => h.trim().toLowerCase());
+    const first = text.split(/\r?\n/).find((l) => l.trim()) || '';
+    const delim = ['\t', ',', ';'].find((d) => first.includes(d)) || ',';
+    const lines = splitRows(text, delim);
+    if (!lines.length) return { stations: [], markers: [], skipped: 0 };
+    const header = lines[0].map((h) => h.toLowerCase().replace(/\s*[(（[].*$/, ''));
     const col = (names) => header.findIndex((h) => names.includes(h));
-    const iName = col(['name', '名稱', '站臺', 'station']);
+    const iName = col(['name', '名稱', '站臺', '站台', '站名', '地點', 'station']);
     const iLat = col(['lat', 'latitude', '緯度']);
     const iLng = col(['lng', 'lon', 'long', 'longitude', '經度']);
     const iAlt = col(['alt', 'elev', 'elevation', '海拔', '高度']);
@@ -38,21 +87,23 @@
     const iType = col(['type', 'kind', '類型', '種類']);
     const iIcon = col(['icon', 'emoji', '圖示']);
     const iNote = col(['note', 'remark', 'desc', '備註', '說明']);
-    if (iLat < 0 || iLng < 0) throw new Error('CSV 需有經緯度欄位（lat/lng 或 緯度/經度）');
+    if (iLat < 0 || iLng < 0) throw new Error('找不到經緯度欄位。第一列要是欄名，例如：名稱,緯度,經度,海拔。');
 
     const cell = (c, i) => (i >= 0 && c[i] != null ? String(c[i]).trim() : '');
     // 類型欄位：出現「標註/marker/mark/註記」視為自訂標註，其餘一律當站臺
     const isMarkerRow = (v) => /^(marker|mark|note|標註|註記|標記)$/i.test(v);
 
     const stations = [], markers = [];
+    let skipped = 0;
     for (let i = 1; i < lines.length; i++) {
-      const c = lines[i].split(delim);
-      const lat = parseFloat(c[iLat]);
-      const lng = parseFloat(c[iLng]);
-      if (!isFinite(lat) || !isFinite(lng)) continue;
+      const c = lines[i];
+      const ll = pairOf(coordNum(c[iLat], 'lat'), coordNum(c[iLng], 'lng'));   // 超出範圍的（例如 TWD97）也不收
+      if (!ll) { skipped++; continue; }
+      const { lat, lng } = ll;
       const group = cell(c, iGroup);
       const note = cell(c, iNote);
       const alt = numOrNull(cell(c, iAlt));   // 沒填就是不知道，不要當成 0
+      const ant = numOrNull(cell(c, iAnt)), trueAlt = numOrNull(cell(c, iTrue));
 
       if (isMarkerRow(cell(c, iType))) {
         markers.push({
@@ -72,34 +123,38 @@
         type: 'station',
         name: cell(c, iName) || `匯入站臺${i}`,
         lat, lng, alt,
-        antenna: iAnt >= 0 ? (parseFloat(c[iAnt]) || 6) : 6,
-        freqMHz: iFreq >= 0 ? (parseFloat(c[iFreq]) || undefined) : undefined,
+        antenna: ant == null ? 6 : ant,
+        freqMHz: numOrNull(cell(c, iFreq)) || undefined,
         ...(note ? { note } : {}),
         ...(group ? { group } : {}),
-        ...(iTrue >= 0 && c[iTrue] != null && String(c[iTrue]).trim() !== '' && isFinite(parseFloat(c[iTrue]))
-          ? { trueAlt: parseFloat(c[iTrue]) } : {}),
+        ...(trueAlt != null ? { trueAlt } : {}),
       });
     }
-    return { stations, markers };
+    return { stations, markers, skipped };
   }
+
+  /** XML 文字內容 → 一般文字（&amp; 之類的代碼、CDATA） */
+  const xmlText = (s) => String(s).replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, (_, t) => t.replace(/&/g, '&amp;'))
+    .replace(/&#(x?)([0-9a-f]+);/gi, (m, x, n) => { const c = parseInt(n, x ? 16 : 10); return c > 0 && c < 0x110000 ? String.fromCodePoint(c) : m; })
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&').trim();
 
   // GPX 航點：<wpt lat lon>[<ele><name>]</wpt> 及自封閉 <wpt .../>
   function parseGPX(text) {
     const out = [];
     let i = 0;
     const push = (attrs, body) => {
-      const la = /\blat="([-\d.]+)"/i.exec(attrs);
-      const lo = /\blon="([-\d.]+)"/i.exec(attrs);
-      if (!la || !lo) return;
-      const lat = parseFloat(la[1]), lng = parseFloat(lo[1]);
-      if (!isFinite(lat) || !isFinite(lng)) return;
+      const la = /\blat=["']([-+\d.]+)["']/i.exec(attrs);
+      const lo = /\blon=["']([-+\d.]+)["']/i.exec(attrs);
+      const ll = la && lo && clampLL(parseFloat(la[1]), parseFloat(lo[1]));
+      if (!ll) return;
+      const { lat, lng } = ll;
       i++;
       const nameM = body && /<name>([\s\S]*?)<\/name>/i.exec(body);
       const eleM = body && /<ele>([\s\S]*?)<\/ele>/i.exec(body);
       out.push({
         id: stationId('st-gpx', i, lat),
         type: 'station',
-        name: nameM ? nameM[1].trim() : `航點${i}`,
+        name: (nameM && xmlText(nameM[1])) || `航點${i}`,
         lat, lng,
         alt: eleM && numOrNull(eleM[1]) != null ? Math.round(numOrNull(eleM[1])) : null,
         antenna: 6,
@@ -312,31 +367,108 @@
     return { lat, lng };
   }
 
+  // ---- 整理匯入的資料 ----------------------------------------------------
+  const cut = (v, n) => [...String(v == null ? '' : v).trim()].slice(0, n).join('');   // 以「字」為單位，不會切壞表情符號
+
+  /** 把一筆站臺／標註整理成 App 認得的樣子；沒有可用座標就回傳 null */
+  function cleanPlace(t, type, i) {
+    const ll = t && typeof t === 'object' ? pairOf(coordNum(t.lat, 'lat'), coordNum(t.lng != null ? t.lng : t.lon, 'lng')) : null;
+    if (!ll) return null;
+    const isMk = type === 'marker';
+    const o = {
+      id: t.id != null && /^[\w.-]{1,60}$/.test(t.id) ? String(t.id) : stationId(isMk ? 'mk-in' : 'st-in', i, ll.lat),
+      type, name: cut(t.name, 60) || `匯入${isMk ? '標註' : '站臺'}${i}`,
+      lat: ll.lat, lng: ll.lng, alt: numOrNull(t.alt),
+    };
+    if (o.alt != null && (t.altSrc === 'dem' || t.altSrc === 'user')) o.altSrc = t.altSrc;
+    if (cut(t.group, 40)) o.group = cut(t.group, 40);
+    if (cut(t.note, 200)) o.note = cut(t.note, 200);
+    if (t.custom) o.custom = true;
+    if (isMk) o.icon = cut(t.icon, 8) || '📌';
+    else ['antenna', 'freqMHz', 'trueAlt'].forEach((k) => { if (numOrNull(t[k]) != null) o[k] = numOrNull(t[k]); });
+    return o;
+  }
+
+  /** 我的位置：座標不能用就當作檔案裡沒有 */
+  function cleanMe(m) {
+    const ll = m && typeof m === 'object' ? pairOf(coordNum(m.lat, 'lat'), coordNum(m.lng, 'lng')) : null;
+    if (!ll) return null;
+    const o = { lat: ll.lat, lng: ll.lng, alt: numOrNull(m.alt) };
+    if (o.alt != null && (m.altSrc === 'dem' || m.altSrc === 'user')) o.altSrc = m.altSrc;
+    if (numOrNull(m.antenna) != null) o.antenna = numOrNull(m.antenna);
+    if (numOrNull(m.at) != null) o.at = numOrNull(m.at);
+    return o;
+  }
+
+  /** 只收認得的設定，型別也要對（def 是預設值）：一個寫錯的值不可以讓整個 App 壞掉 */
+  function cleanSettings(raw, def) {
+    const out = {};
+    Object.keys(def).forEach((k) => {
+      const v = raw && raw[k], d = def[k];
+      if (Array.isArray(d)) { if (Array.isArray(v)) out[k] = v.map(String); }
+      else if (typeof d === 'number') { if (typeof v === 'number' && isFinite(v)) out[k] = v; }
+      else if (typeof d === 'boolean') { if (typeof v === 'boolean') out[k] = v; }
+    });
+    return out;
+  }
+
+  /**
+   * 把新的一批併進現有清單。跟現有的同名、同一點（約 10 m 內）、同頻率就略過（同一份檔案匯入兩次）；
+   * 檔案自己的每一筆都保留 —— 同一個站臺常有兩個頻率，還原備份更不可以少東西。
+   * 代號缺了或撞到就換一個：代號重複的話，選取、編輯、刪除都會落到另一筆上。
+   * @param taken 其他清單已經用掉的代號
+   * @returns { list, added, dup }
+   */
+  function mergePlaces(have, add, taken = []) {
+    const sig = (t) => `${t.name}|${t.lat.toFixed(4)}|${t.lng.toFixed(4)}|${t.freqMHz || ''}`;
+    const ids = new Set([...taken, ...have.map((t) => t.id)]), sigs = new Set(have.map(sig));
+    const list = have.slice();
+    (add || []).forEach((t) => {
+      if (sigs.has(sig(t))) return;
+      const base = t.id == null ? 'p' : t.id;
+      let id = base;
+      for (let n = 2; ids.has(id); n++) id = `${base}-${n}`;
+      list.push({ ...t, id });
+      ids.add(id);
+    });
+    const added = list.length - have.length;
+    return { list, added, dup: (add || []).length - added };
+  }
+
   /**
    * 依副檔名/內容判斷格式並解析。
-   * @returns { stations, markers, me?, settings?, groups?, mode:'replace'|'append' }
+   * @returns { stations, markers, me?, settings?, groups?, mode:'replace'|'append', skipped }
    */
   function parseStations(text, filename = '') {
     const t = text.trim();
     const fn = filename.toLowerCase();
+    if (/\.(xlsx?|kmz|zip)$/.test(fn) || t.startsWith('PK\u0003')) {
+      throw new Error('這種檔案不能直接匯入。Excel 請用「另存新檔 → CSV」存一份再匯入。');
+    }
     if (fn.endsWith('.json') || t[0] === '{' || t[0] === '[') {
-      const d = JSON.parse(t);
-      if (Array.isArray(d)) return { stations: d, markers: [], mode: 'replace' };
+      let d;
+      try { d = JSON.parse(t); } catch (_) { throw new Error('這個 JSON 檔不完整或已經損壞，讀不出來。'); }
+      const all = Array.isArray(d) ? d : [].concat((d && d.stations) || []);
+      const mks = Array.isArray(d) ? [] : [].concat((d && d.markers) || []);
+      const isMk = (x) => !!x && x.type === 'marker';
+      const stations = all.filter((x) => !isMk(x)).map((x, i) => cleanPlace(x, 'station', i + 1));
+      const markers = all.filter(isMk).concat(mks).map((x, i) => cleanPlace(x, 'marker', i + 1));
+      const ok = (x) => !!x;
       return {
-        me: d.me,
-        stations: d.stations || [],
-        markers: d.markers || [],
-        groups: d.groups || null,
-        settings: d.settings,
+        me: cleanMe(d && d.me),
+        stations: stations.filter(ok), markers: markers.filter(ok),
+        groups: (d && Array.isArray(d.groups) && d.groups) || null,
+        settings: d && d.settings,
         mode: 'replace',
+        skipped: stations.length + markers.length - stations.filter(ok).length - markers.filter(ok).length,
       };
     }
     if (fn.endsWith('.gpx') || t.includes('<gpx') || t.includes('<wpt')) {
-      return { stations: parseGPX(t), markers: [], mode: 'append' };
+      return { stations: parseGPX(t), markers: [], mode: 'append', skipped: 0 };
     }
-    const csv = parseCSV(t);
-    return { stations: csv.stations, markers: csv.markers, mode: 'append' };
+    return { ...parseCSV(t), mode: 'append' };
   }
 
-  global.Parse = { parseStations, parseCSV, parseGPX, parseLatLng, parseCoordComponent, coordProblem };
+  global.Parse = { parseStations, parseCSV, parseGPX, parseLatLng, parseCoordComponent, coordProblem,
+    decodeText, cleanSettings, mergePlaces };
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -101,9 +101,13 @@
     const gap = 250 - (Date.now() - lastReqAt);   // 共用免費服務，請求間留間隔
     if (gap > 0) await sleep(gap);
     lastReqAt = Date.now();
-    const res = await fetch(url);
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    return res.text();
+    // 一顆一顆排隊抓：其中一個連線卡住，後面全部都會等，所以要有時限
+    const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 10000);
+    try {
+      const res = await fetch(url, { signal: ctl.signal });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      return await res.text();
+    } finally { clearTimeout(timer); }
   }
 
   /** 把 TLE 文字（名稱行 + 兩行一組，可能多組）解析為陣列 */
@@ -141,7 +145,8 @@
     // 3) 備援 API 依編號（JSON）
     if (e.norad) {
       const j = JSON.parse(await politeFetch(`${SRC_BACKUP}/${e.norad}`));
-      if (j && j.line1 && j.line2) return { name: j.name || e.name, l1: j.line1, l2: j.line2 };
+      // 名稱一樣要比對：編號要是錯的，寧可說抓不到，也不要把別顆衛星當成它
+      if (j && j.line1 && j.line2 && nameMatches(j.name || '', e.match)) return { name: j.name || e.name, l1: j.line1, l2: j.line2 };
     }
     throw new Error('TLE 無資料');
   }

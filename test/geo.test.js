@@ -9,12 +9,13 @@ require('../js/elevation.js');
 require('../js/parse.js');
 require('../js/sky.js');
 require('../js/groups.js');
+require('../js/data.js');
 globalThis.satellite = require('../vendor/satellite/satellite.min.js');
 require('../js/sats.js');
 require('../js/attitude.js');
 require('../js/ar.js');
 require('../js/update.js');
-const { Geo, Elevation, Parse, Sky, Groups, Sats, ARView, Attitude, Updater } = globalThis;
+const { Geo, Elevation, Parse, Sky, Groups, Sats, ARView, Attitude, Updater, SampleData } = globalThis;
 
 let pass = 0, fail = 0;
 function ok(name, cond) {
@@ -79,6 +80,55 @@ console.log('elevation — 遮蔽分析');
   ok('淨空路徑 Deygout ~0 dB', approx(b.diffractionMulti, 0, 0.01));
 }
 
+console.log('elevation — 端點附近與已知海拔');
+{
+  // 平地 60 km、兩端站在 1500 m 的山頂上，天線只有 3 m：緊鄰天線的地面一定「淨空不足」
+  const mk = (n, D = 60000) => Array.from({ length: n + 1 }, (_, i) => {
+    const d = (D * i) / n, e = Math.min(d, D - d);
+    return { dist: d, ground: Math.max(100, 1500 - e * 0.5) };
+  });
+  const o = { obsAntenna: 3, tgtAntenna: 3, freqMHz: 145 };
+  const sparse = Elevation.analyzePath(mk(96), o), dense = Elevation.analyzePath(mk(1500), o);
+  ok('逐點取樣時，天線腳邊的地面不會被當成障礙', dense.clear && sparse.clear);
+  // 山頂在地形資料裡被削平 40 m：用已知海拔，端點附近也不誤判
+  const flat = mk(1500).map((p) => ({ ...p, ground: Math.min(p.ground, 1460) }));
+  const known = Elevation.analyzePath(flat, { ...o, obsTopAlt: 1503, tgtTopAlt: 1503 });
+  ok('給了兩端的絕對高度就用它，不用地形推算', known.h1 === 1503 && known.h2 === 1503 && known.clear);
+  // 真的擋在 500 m 外的山要抓得到，太近（150 m 內）的高低差是資料誤差
+  const wall = (at) => mk(1500).map((p) => (Math.abs(p.dist - at) < 30 ? { ...p, ground: 1600 } : p));
+  ok('500 m 外的山會擋', !Elevation.analyzePath(wall(520), o).losClear);
+  ok('100 m 內的突起不算（座標、地形資料的誤差）', Elevation.analyzePath(wall(100), o).losClear);
+  // 一道山脊：取樣變密，繞射損耗不可以跟著灌水
+  const ridge = (n) => Array.from({ length: n + 1 }, (_, i) => {
+    const d = (60000 * i) / n;
+    return { dist: d, ground: 100 + 900 * Math.exp(-(((d - 30000) / 1500) ** 2)) };
+  });
+  const a = Elevation.analyzePath(ridge(96), { ...o, obsTopAlt: 700, tgtTopAlt: 700 });
+  const b = Elevation.analyzePath(ridge(1500), { ...o, obsTopAlt: 700, tgtTopAlt: 700 });
+  ok(`取樣 96 點與 1500 點，損耗相近（${a.diffractionLoss.toFixed(1)}／${b.diffractionLoss.toFixed(1)} dB）`,
+    Math.abs(a.diffractionLoss - b.diffractionLoss) < 1.5);
+  ok('最緊要處落在山脊上', Math.abs(b.worst.dist - 30000) < 600 && b.worst.blocked);
+  // 短路徑：端點 150 m 內不算遮擋，繞射損耗也不可以算進去（一邊說淨空、一邊扣 17 dB）
+  const short = Elevation.analyzePath(Array.from({ length: 501 }, (_, i) => ({ dist: i * 20, ground: i >= 6 && i <= 7 ? 180 : 100 })),
+    { obsAntenna: 50, tgtAntenna: 50, freqMHz: 145 });
+  ok('10 km 路徑：判定淨空就不扣繞射損耗', short.clear && short.losClear && short.diffractionLoss < 0.1, String(short.diffractionLoss));
+}
+
+console.log('data — 範例座標換新');
+{
+  const old = [{ id: 'st-egong', type: 'station', name: '我改過名字', lat: 24.63, lng: 121.15, alt: 1579, antenna: 22 },
+    { id: 'st-dadu', name: '大肚山台', lat: 24.155, lng: 120.615, alt: 310, note: '台中望高寮' },
+    { id: 'st-shou', name: '壽山台', lat: 22.65, lng: 120.26, alt: 356 },            // 使用者自己移過
+    { id: 'st-1700000000000', name: '自己加的', lat: 24.63, lng: 121.15, alt: 5 }];
+  const n = SampleData.upgrade(old), egong = SampleData.stations.find((s) => s.id === 'st-egong');
+  ok('舊的範例座標換成正確位置', n === 2 && old[0].lat === egong.lat && old[0].lng === egong.lng);
+  ok('名稱、天線等其他欄位保留', old[0].name === '我改過名字' && old[0].antenna === 22 && old[0].alt === 1579);
+  ok('使用者移動過的、自己加的不動', old[2].lat === 22.65 && old[3].lat === 24.63);
+  ok('換過一次就不再動', SampleData.upgrade(old) === 0 && SampleData.upgrade(null) === 0);
+  const all = [...SampleData.stations, ...SampleData.peaks, ...SampleData.markers];
+  ok('內建資料的代號不重複', new Set(all.map((x) => x.id)).size === all.length);
+}
+
 console.log('elevation — Deygout 多重刀刃');
 {
   const D = 60000, N = 120, prof = [];
@@ -137,6 +187,50 @@ async function runParseTests() {
   const json = JSON.stringify({ stations: [{ id: 'j', type: 'station', name: 'J', lat: 23, lng: 121, alt: 0 }] });
   const r3 = Parse.parseStations(json, 'x.json');
   ok('JSON 取代模式', r3.mode === 'replace' && r3.stations.length === 1);
+
+  console.log('parse — 別人給的檔案、Excel 存的檔案');
+  const utf8 = (s) => new TextEncoder().encode(s);
+  ok('Big5（中文版 Excel 的 CSV）不會變亂碼', Parse.decodeText(new Uint8Array([0xa4, 0x6a, 0xa8, 0x7b, 0xa4, 0x73])) === '大肚山');
+  ok('UTF-8 有沒有 BOM 都行', Parse.decodeText(utf8('\ufeff大肚山')) === '大肚山' && Parse.decodeText(utf8('大肚山')) === '大肚山');
+  ok('UTF-16（Excel 的 Unicode 文字）', Parse.decodeText(new Uint8Array([0xff, 0xfe, 0x27, 0x59, 0x9a, 0x80, 0x71, 0x5c])) === '大肚山');
+  const q = Parse.parseStations('名稱,緯度,經度,海拔(m),備註\r\n"山頂, 東側",23.4,120.9,300,"他說 ""可以"""\r\n乙,"23°28\'12""N","120°57\'26""E",,\r\n丙,2596286,245648,,\r\n', 'x.csv');
+  ok('CSV 引號裡的逗號與引號', q.stations.length === 2 && q.stations[0].name === '山頂, 東側' && q.stations[0].note === '他說 "可以"');
+  ok('CSV 欄名帶單位也認得', q.stations[0].alt === 300);
+  ok('CSV 度分秒會換算（不會只讀到 23）', approx(q.stations[1].lat, 23.47, 1e-4) && approx(q.stations[1].lng, 120.95722, 1e-4));
+  ok('CSV 座標不合理的列不收，並計數', q.skipped === 1);
+  const cellOf = (la, lo) => Parse.parseStations(`name,lat,lng\nA,"${la.replace(/"/g, '""')}","${lo.replace(/"/g, '""')}"\n`, 'x.csv').stations[0];
+  ok('CSV 一格塞兩個數字、夾字、經緯度填反的不收（不可以猜）', ['23.47 120.95', '約23.47', '23 28', "23°75'", 'E23.47', 'abc'].every((v) => !cellOf(v, '120.9')));
+  ok('CSV 各種正常寫法都收', [['N23.47', 'E120.95'], ['北緯23.47度', '東經120.95度'], ['23 28 12', '120 57 0'], ["23°28.2'", '120.95°'], ['-23.47', '-120.95']]
+    .every(([la, lo]) => { const r = cellOf(la, lo); return r && approx(Math.abs(r.lat), 23.47, 1e-3) && approx(Math.abs(r.lng), 120.95, 1e-3); }));
+  ok('CSV 分號分隔', Parse.parseStations('name;lat;lng\nA;23.4;120.9\n', 'x.csv').stations.length === 1);
+  const gx = Parse.parseStations("<gpx><wpt lat='23.4' lon='120.9'><name>A &amp; B&#23665;</name></wpt>" +
+    '<wpt lat="23.4" lon="120.8"><name><![CDATA[甲<乙>]]></name></wpt><wpt lat="99" lon="120.8"/></gpx>', 'x.gpx');
+  ok('GPX 名稱的代碼會還原、超出範圍的不收', gx.stations.length === 2 && gx.stations[0].name === 'A & B山' && gx.stations[1].name === '甲<乙>');
+  const messy = Parse.parseStations(JSON.stringify({ me: { lat: 999, lng: 1 }, stations: [{ name: '沒有代號', lat: '24.1', lng: 121 },
+    { id: 'x" onclick="', lat: 24.2, lng: 121 }, { id: 'nopos', name: '沒座標' }, null, { id: 'm', type: 'marker', name: '其實是標註', lat: 24, lng: 121 }],
+    markers: [{ id: 'k', lat: 24, lng: 121.1, icon: '🚗', alt: 5, altSrc: 'user' }] }), 'x.json');
+  ok('JSON：補代號、文字座標轉數字', messy.stations.length === 2 && messy.stations.every((s) => /^[\w.-]+$/.test(s.id) && s.type === 'station' && s.name) && messy.stations[0].lat === 24.1);
+  ok('JSON：沒有座標的丟掉並計數、標註歸到標註', messy.skipped === 2 && messy.markers.length === 2 && messy.markers[0].name === '其實是標註');
+  ok('JSON：我的位置不合理就當作沒有', messy.me === null && messy.markers[1].altSrc === 'user');
+  const errOf = (t, n) => { try { Parse.parseStations(t, n); return ''; } catch (e) { return e.message; } };
+  ok('壞掉的 JSON、Excel 檔、沒有經緯度欄：說得出原因', /損壞/.test(errOf('{"a":', 'x.json')) &&
+    /CSV/.test(errOf('PK\u0003\u0004xx', 'x.xlsx')) && /欄名/.test(errOf('a,b\n1,2', 'x.csv')));
+  const def = { a: 1, b: true, list: ['iss'], t: null };
+  const nm = Parse.parseStations('名稱;緯度;經度;海拔;天線;真實高度\n甲;23,47;120,957;"3,952";0;\n乙;23.4;120.9;1200;;"1,250"\n', 'x.csv').stations;
+  ok('海拔的千分位逗號、小數點用逗號、天線填 0', nm[0].alt === 3952 && nm[0].lat === 23.47 && nm[0].lng === 120.957 && nm[0].antenna === 0 &&
+    nm[1].antenna === 6 && nm[1].trueAlt === 1250 && nm[0].trueAlt === undefined, JSON.stringify(nm));
+  ok('設定只收認得的欄位、型別要對', JSON.stringify(Parse.cleanSettings({ a: 'x', b: false, list: [1], t: 'now', z: 9 }, def)) === '{"b":false,"list":["1"]}');
+  const one = Parse.parseStations('name,lat,lng\n甲,23.4,120.9\n', 'x.csv').stations, other = Parse.parseStations('name,lat,lng\n乙,23.4,120.9\n', 'y.csv').stations;
+  const m1 = Parse.mergePlaces([], one), m2 = Parse.mergePlaces(m1.list, one), m3 = Parse.mergePlaces(m1.list, other);
+  ok('同一份檔案匯入兩次不會重複', m1.added === 1 && m2.added === 0 && m2.dup === 1 && m2.list.length === 1);
+  const two = Parse.parseStations('name,lat,lng,freq\n合歡山,24.1423,121.2715,145.64\n合歡山,24.1423,121.2715,438.5\n', 'x.csv').stations;
+  const f1 = Parse.mergePlaces([], two), f2 = Parse.mergePlaces(f1.list, two);
+  ok('同一個站臺兩個頻率都留著，再匯入一次也不重複', f1.added === 2 && f2.added === 0 && Parse.mergePlaces([two[0]], [two[1]]).added === 1 && new Set(f1.list.map((t) => t.id)).size === 2);
+  const noId = Parse.parseStations(JSON.stringify({ stations: [{ name: 'a', lat: 24, lng: 121 }], markers: [{ name: 'b', lat: 24, lng: 121 }] }), 'x.json');
+  ok('沒寫代號的會補上，不會叫 undefined', !/undefined/.test(noId.stations[0].id + noId.markers[0].id) &&
+    Parse.mergePlaces([], [{ name: 'a', lat: 1, lng: 1 }, { name: 'b', lat: 1, lng: 1 }]).list.map((t) => t.id).join() === 'p,p-2');
+  ok('代號撞到會換一個', m3.added === 1 && new Set(m3.list.map((t) => t.id)).size === 2 &&
+    Parse.mergePlaces([], one, [one[0].id]).list[0].id !== one[0].id);
 
   console.log('parse — 萬用座標');
   const coordCases = [
@@ -287,7 +381,12 @@ async function runParseTests() {
     ok('內建群組取得顏色', Groups.resolve('north').color === '#4da3ff');
     ok('依 type 落到預設群組',
       Groups.groupIdOf({ type: 'peak' }) === 'peak' && Groups.groupIdOf({ type: 'marker' }) === 'mark');
+    ok('群組顏色只收色碼', Groups.register('怪色', '怪色', 'red;background:url(x)').color === Groups.autoColor('怪色') &&
+      Groups.register('好色', '好色', '#12abEF').color === '#12abEF');
     ok('明確 group 優先於 type', Groups.groupIdOf({ type: 'peak', group: 'north' }) === 'north');
+    ok('寫「北部」就是內建的北部，不會變出第二個同名群組',
+      Groups.groupIdOf({ type: 'station', group: '北部' }) === 'north' && Groups.register('北部', '北部') === Groups.resolve('north') &&
+      Groups.learn([{ type: 'station', group: '北部' }]).filter((g) => g.name === '北部').length === 1);
     // 沒看過的群組自動註冊，且同名永遠同色
     const c1 = Groups.colorOf({ type: 'station', group: '花東線' });
     const c2 = Groups.colorOf({ type: 'station', group: '花東線' });
@@ -561,6 +660,45 @@ async function runParseTests() {
     const s3Before = s3;
     await Elevation.fetchElevations([{ lat: lat + 0.001, lng: lng + 0.001 }], { zMax: 12 });
     ok('同一張圖磚命中記憶體快取（不重抓）', s3 === s3Before);
+
+    // 遠距離用的粗圖磚查到的值，不可以拿來當那個地點的海拔（玉山在 z10 少 86 m）
+    const here = [{ lat: lat + 0.002, lng }];
+    await Elevation.fetchElevations(here, { zoom: 9 });
+    s3 = 0;
+    await Elevation.fetchElevations(here, { zoom: 13 });
+    ok('低解析查過的點，要高解析時會重查', s3 === 1);
+    await Elevation.fetchElevations(here, { zoom: 9 });
+    ok('反過來就直接用高解析的值', s3 === 1);
+
+    // 剖面逐像素取樣：每張圖磚中間有一道 100 m 寬、1500 m 高的山脊，96 點（每點隔 1 km）會漏掉
+    const okPng = (b) => async () => ({ ok: true, status: 200, arrayBuffer: async () => b.buffer.slice(b.byteOffset, b.byteOffset + b.length) });
+    const ridged = makePng(256, 256, (x) => (x >= 127 && x <= 129 ? 1500 : 200)), A = { lat: 23.5, lng: 120.5 }, B = { lat: 23.5, lng: 121.45 };
+    const saved = global.fetch;
+    global.fetch = okPng(ridged);
+    Elevation._cache.clear(); Elevation._demTiles.clear();
+    const prof = await Elevation.buildProfile(A, B);
+    const hits = prof.reduce((n, p, i) => n + (p.ground > 1400 && !(i && prof[i - 1].ground > 1400) ? 1 : 0), 0);
+    ok(`剖面不漏掉狹窄的稜線（${prof.length} 點、${hits} 道）`, prof.length === 1501 && hits >= 10);
+    ok('剖面頭尾對得上兩端', prof[0].dist === 0 && approx(prof[1500].dist, Geo.distance(A, B), 1));
+    global.fetch = async (url) => (/elevation-tiles-prod/.test(url) ? { ok: false, status: 503 }
+      : { ok: true, json: async () => ({ elevation: Array(new URL(url).searchParams.get('latitude').split(',').length).fill(50) }) });
+    Elevation._cache.clear(); Elevation._demTiles.clear();
+    const sparse = await Elevation.buildProfile(A, B);
+    ok('圖磚抓不到 → 剖面退回 96 段，走備援', sparse.length === 97 && sparse.every((p) => p.ground === 50));
+    // 只有一部分圖磚抓不到：抓到的照用，備援只補缺的點
+    let asked = 0;
+    const half = okPng(ridged);
+    global.fetch = async (url) => {
+      if (/elevation-tiles-prod/.test(url)) return Number(url.split('/').slice(-2)[0]) % 2 ? half() : { ok: false, status: 503 };
+      const k = new URL(url).searchParams.get('latitude').split(',').length;
+      asked += k;
+      return { ok: true, json: async () => ({ elevation: Array(k).fill(50) }) };
+    };
+    Elevation._cache.clear(); Elevation._demTiles.clear();
+    const mixed = await Elevation.buildProfile(A, B);
+    ok(`部分圖磚抓不到 → 只向備援補缺的（97 點中補 ${asked} 點）`, mixed.length === 97 && asked > 10 && asked < 90 &&
+      mixed.filter((p) => p.ground === 50).length === asked && approx(mixed[96].dist, Geo.distance(A, B), 1));
+    global.fetch = saved;
 
     // 圖磚抓不到 → 自動退回 open-meteo
     Elevation._cache.clear(); Elevation._demTiles.clear();
@@ -1010,6 +1148,18 @@ async function runParseTests() {
     const durMin = (np.end - np.start) / 60000;
     ok('過境時長合理（1–12 分鐘）', durMin >= 1 && durMin <= 12);
     ok('過境結果含肉眼可見性欄位', typeof np.visible === 'boolean' && 'sunlit' in np && 'dark' in np);
+
+    // ---- 備援來源也要比對名稱 ----
+    {
+      const savedFetch = global.fetch;
+      const reply = (name) => async (url) => (/celestrak/.test(url) ? { ok: false, status: 403 }
+        : { ok: true, status: 200, text: async () => JSON.stringify({ name, line1: '1 x', line2: '2 x' }) });
+      global.fetch = reply('OTHER SAT');
+      ok('備援給的是別顆衛星 → 當作抓不到', (await Sats.ensureTles(['himawari9'])).himawari9.state === 'error' && !Sats.hasTle('himawari9'));
+      global.fetch = reply('HIMAWARI-9');
+      ok('備援名稱相符才採用', (await Sats.ensureTles(['himawari9'])).himawari9.state === 'ok');
+      global.fetch = savedFetch;
+    }
 
     // ---- 同步衛星 ----
     ok('目錄含 3 顆同步衛星', Sats.GEO_IDS.length === 3 && Sats.GEO_IDS.indexOf('st2') >= 0);
