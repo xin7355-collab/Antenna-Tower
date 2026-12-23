@@ -976,7 +976,7 @@
           : altPending(t)) + marginTxt;
       return `<li class="tgt${sel}${customCls}" data-id="${esc(t.id)}">` +
         `<span class="t-ico">${esc(ico)}</span>` +
-        `<span class="t-main"><b>${esc(t.name)}</b> ${badge}${star}${customBadge}` +
+        `<span class="t-main"><span class="t-name"><b>${esc(t.name)}</b>${badge}${star}${customBadge}</span>` +
         `<small>${esc(sub)}</small></span></li>`;
     };
 
@@ -1882,6 +1882,8 @@
           /^(INPUT|TEXTAREA|SELECT)$/.test((document.activeElement || {}).tagName || ''),
       });
     }
+    global.APP_OK = true;                      // 走到這裡表示這一版開得起來：不必改用備份，也才可以存成備份
+    if (global.Offline) Offline.init();
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);

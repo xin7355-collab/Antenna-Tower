@@ -15,11 +15,34 @@
   <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
   <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png" />
   <link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png" />
-  <link rel="stylesheet" href="vendor/leaflet/leaflet.css" />
   <!-- 版本號由部署流程填入（見 js/update.js）；本機預覽時保持佔位字串 -->
   <script>window.APP_BUILD = '__BUILD__'; window.APP_BUILD_TIME = '__BUILD_TIME__';</script>
-  <!-- 快取破除：每次載入都抓最新樣式，避免瀏覽器沿用舊版 -->
-  <script>document.write('<link rel="stylesheet" href="css/style.css?v=' + Date.now() + '">');</script>
+  <script>
+    (function () {
+      var now = Date.now(), updating = /[?&]u=/.test(location.search), gone = false, timer;
+      // 程式與樣式的網址後面加上時間：每次都抓最新的，避免瀏覽器沿用舊版。
+      // 由手機裡的備份開啟時（js/offline.js 會標上 APP_COPY）改加版本號，由 sw.js 從同一份備份拿。
+      window.APP_FILE = function (f) {
+        return f + (window.APP_COPY ? '?copy=' + APP_BUILD : /^vendor/.test(f) ? '' : '?v=' + now);
+      };
+      // 訊號很弱、程式檔沒到，或新版一啟動就當掉，畫面會是死的：有備份就改用備份（只試一次）。
+      // APP_OK 由 js/app.js 在順利啟動之後設定
+      window.APP_RESCUE = function () {
+        var sw = navigator.serviceWorker;
+        if (gone || window.APP_OK || window.APP_COPY || !sw || !sw.controller || /[?&]copy=/.test(location.search)) return;
+        gone = true;
+        location.replace(location.pathname + '?copy=1');
+      };
+      // 一般開啟最多等 15 秒；正在換新版時，只要還有檔案陸續到就繼續等，不然網路慢的人永遠換不過去
+      function wait() { clearTimeout(timer); timer = setTimeout(APP_RESCUE, 15000); }
+      window.APP_STEP = function () { if (updating) wait(); };
+      wait();
+      window.addEventListener('error', APP_RESCUE);
+      ['vendor/leaflet/leaflet.css', 'css/style.css'].forEach(function (f) {
+        document.write('<link rel="stylesheet" href="' + APP_FILE(f) + '" onload="APP_STEP()" onerror="APP_RESCUE()">');
+      });
+    })();
+  </script>
 </head>
 <body>
   <header class="topbar">
@@ -199,22 +222,18 @@
           <span>⭐最佳可通</span>
         </div>
         <div class="tip">💡 點地圖空白處會先顯示那裡的海拔和距離，再決定要不要新增；點既有項目可選取／編輯。要移動既有項目，請用編輯裡的「移動」（已關閉手動拖曳，避免誤拖）。</div>
-        <div class="ver-row"><span id="app-version"></span><button id="btn-update">檢查更新</button></div>
+        <div class="ver-row"><span><span id="app-version"></span><span id="app-offline"></span></span><button id="btn-update">檢查更新</button></div>
       </div>
     </aside>
   </main>
 
-  <script src="vendor/leaflet/leaflet.js"></script>
-  <script src="vendor/satellite/satellite.min.js"></script>
-  <!-- 快取破除：每次載入都以時間戳抓最新程式，確保拿到最新修正 -->
+  <!-- 程式檔一律列在這裡、經過 APP_FILE，不要另外寫 script 標籤：沒有網路時才拿得到備份裡的 -->
   <script>
-    (function () {
-      var v = Date.now();
-      ['js/geo.js', 'js/elevation.js', 'js/parse.js', 'js/sky.js', 'js/groups.js', 'js/ui.js', 'js/data.js',
-       'js/sats.js', 'js/map.js', 'js/attitude.js', 'js/ar.js', 'js/update.js', 'js/app.js'].forEach(function (f) {
-        document.write('<script src="' + f + '?v=' + v + '"><\/script>');
-      });
-    })();
+    ['vendor/leaflet/leaflet.js', 'vendor/satellite/satellite.min.js',
+     'js/geo.js', 'js/elevation.js', 'js/parse.js', 'js/sky.js', 'js/groups.js', 'js/ui.js', 'js/data.js',
+     'js/sats.js', 'js/map.js', 'js/attitude.js', 'js/ar.js', 'js/update.js', 'js/offline.js', 'js/app.js'].forEach(function (f) {
+      document.write('<script src="' + APP_FILE(f) + '" onload="APP_STEP()" onerror="APP_RESCUE()"><\/script>');
+    });
   </script>
 </body>
 </html>

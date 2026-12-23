@@ -116,11 +116,12 @@ body { display: flex; flex-direction: column; background: #0e1116; color: #e8ecf
 .tgt:hover { background: #1a2029; }
 .tgt.sel { background: #1d2b4d; outline: 1px solid #2f6fff; }
 .t-ico { font-size: 18px; }
-.t-main { display: flex; flex-direction: column; }
+.t-main { display: flex; flex-direction: column; flex: 1; min-width: 0; }
+.t-name { display: flex; flex-wrap: wrap; align-items: center; row-gap: 2px; }   /* 名稱和「通／擋」排在同一行 */
 .t-main small { color: #8a99a8; font-size: 11px; }
 .b-ok, .b-marg, .b-bad, .b-custom { font-size: 11px; padding: 0 5px; border-radius: 4px; margin-left: 4px; }
 .b-custom { background: #4a3410; color: #ffb247; }
-.tgt-custom .t-main > b { color: #ffb247; }   /* 自訂地點名稱用琥珀色 */
+.tgt-custom .t-name > b:first-child { color: #ffb247; }   /* 自訂地點名稱用琥珀色 */
 .b-ok { background: #17402c; color: #35d07f; }
 .b-marg { background: #40340f; color: #f5b942; }
 .b-bad { background: #431a1a; color: #ff6161; }
@@ -403,6 +404,9 @@ body.ar-full-active { overflow: hidden; }
 /* ===== 版本與更新 ===== */
 .ver-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 14px;
   padding-top: 10px; border-top: 1px solid #232b35; font-size: 12px; color: #7f8d9b; }
+#app-offline { display: block; margin-top: 3px; }
+#app-offline.ok { color: #7fd6a0; }
+#app-offline.warn { color: #e8b86a; }
 .ver-row button { background: #222a35; color: #cdd6df; border: 1px solid #333e4b; border-radius: 8px;
   padding: 0 14px; min-height: 40px; font-size: 13px; cursor: pointer; }
 .upd-bar { position: fixed; left: 50%; transform: translateX(-50%); z-index: 15000;

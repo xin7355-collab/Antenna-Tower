@@ -33,28 +33,39 @@
   function store(v) { try { global.localStorage.setItem(KEY, v); } catch (_) { /* 無痕模式 */ } }
   function tried() { try { return global.localStorage.getItem(KEY); } catch (_) { return null; } }
 
-  async function fetchLatest() {
-    const r = await fetch('version.json?t=' + Date.now(), { cache: 'no-store' });
-    return r.ok ? r.json() : null;
-  }
+  const fetchLatest = () => Elevation.fetchWithin(10000, 'version.json?t=' + Date.now(),
+    (r) => (r.ok ? r.json() : null), { cache: 'no-store' });
 
-  /** 換成新版。網址帶版本號，才不會又拿到快取裡的舊頁面 */
-  async function apply(latest) {
+  /**
+   * 換成新版。先把新的首頁抓下來確認，再離開目前這一頁：訊號不穩時直接跳走，
+   * 會連現在還能用的這一頁都沒有。（順便把主畫面啟動網址的快取也換新，下次開啟就是新版）
+   * @param auto 自動更新：抓的這段時間使用者可能已經開始用了；網路很慢的話，換過去會空白很久。
+   *             兩種情況都不要自作主張，改成顯示提示列
+   * @returns 換不過去的原因；成功就已經離開這一頁了
+   */
+  async function apply(latest, auto) {
+    const base = location.pathname, t0 = Date.now();
+    let html = '';
+    try {
+      html = await Elevation.fetchWithin(15000, base, (r) => (r.ok ? r.text() : ''), { cache: 'reload' });
+    } catch (_) { /* 斷線或太慢 */ }
+    if (!html) return '網路不穩，抓不到新版，請稍後再試';
+    if (html.indexOf(latest) < 0) return '新版正在上線，請過幾分鐘再試';
+    if (auto && (busyFn() || Date.now() - t0 > 3000)) return '先不打斷';
     store(latest);
-    const base = location.pathname;
-    // 順便把主畫面啟動網址的快取也換新，下次開啟就是新版
-    try { await fetch(base, { cache: 'reload' }); } catch (_) { /* 失敗也照樣往下走 */ }
-    location.replace(base + '?u=' + latest);
+    location.replace(base + '?u=' + latest);       // 網址帶版本號，才不會又拿到快取裡的舊頁面
+    return '';
   }
 
-  function showBar(latest) {
+  function showBar() {
     if (bar) return;
     const d = global.document;
     bar = d.createElement('div');
     bar.className = 'upd-bar';
     bar.innerHTML = '<span>有新版本</span><button type="button">立即更新</button>';
     const btn = bar.querySelector('button');
-    const go = () => { btn.textContent = '更新中…'; apply(latest); };
+    // 按下去時重新查一次版本：提示列擺著的這段時間，可能又出了更新的
+    const go = async () => { btn.textContent = '更新中…'; await check(true); btn.textContent = '立即更新'; };
     if (global.UI && UI.bindTap) UI.bindTap(btn, go); else btn.onclick = go;
     d.body.appendChild(bar);
   }
@@ -67,10 +78,18 @@
     let info = null;
     try { info = await fetchLatest(); } catch (_) { /* 離線 */ }
     if (!info || !isStamped(info.build)) { if (manual) UI.toast('查不到版本資訊，請確認網路後再試', 'warn'); return; }
-    if (info.build === build) { if (manual) UI.toast('已經是最新版', 'ok', 2500); return; }
-    if (manual) { apply(info.build); return; }
-    if (decide(build, info.build, busyFn(), tried()) === 'auto') apply(info.build);
-    else showBar(info.build);
+    if (info.build === build) {
+      if (bar) { bar.remove(); bar = null; }
+      if (manual) UI.toast('已經是最新版', 'ok', 2500);
+      return;
+    }
+    if (manual) {
+      const why = await apply(info.build);
+      if (why) UI.toast(why, 'warn', 4500);
+      return;
+    }
+    if (decide(build, info.build, busyFn(), tried()) === 'auto' && !(await apply(info.build, true))) return;
+    showBar();
   }
 
   /** @param opts.busy 回傳 true 表示正在使用中，不要自動重新載入 */
@@ -82,9 +101,10 @@
     const btn = d.getElementById('btn-update');
     if (btn) { if (global.UI && UI.bindTap) UI.bindTap(btn, () => check(true)); else btn.onclick = () => check(true); }
 
-    if (/[?&]u=/.test(location.search)) {      // 剛更新完：網址還原、告知
+    const q = location.search;
+    if (/[?&](u|copy)=/.test(q)) {               // 剛更新完、或剛改用備份（index.html）：網址還原
       try { history.replaceState(null, '', location.pathname); } catch (_) { /* 無妨 */ }
-      if (tried() === build && global.UI) UI.toast('✓ 已更新到最新版', 'ok', 3000);
+      if (/[?&]u=/.test(q) && !global.APP_COPY && tried() === build && global.UI) UI.toast('✓ 已更新到最新版', 'ok', 3000);
     }
     d.addEventListener('visibilitychange', () => { if (!d.hidden) check(); });
     global.addEventListener('pageshow', (e) => { if (e.persisted) check(); });

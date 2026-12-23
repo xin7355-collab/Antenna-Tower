@@ -39,6 +39,10 @@ jobs:
           printf '{"build":"%s","time":"%s"}\n' "$BUILD" "$TIME" > version.json
           grep -q "APP_BUILD = '${BUILD}'" index.html
           cat version.json
+          # 離線備份的檔案清單與 SHA-256（js/offline.js 逐一核對，新舊版本不會混在一起）
+          find index.html css js vendor -type f \( -name '*.html' -o -name '*.css' -o -name '*.js' \) | sort | xargs sha256sum |
+            jq -Rn --arg b "$BUILD" '{build: $b, files: ([inputs | split("  ") | {(.[1]): .[0]}] | add)}' > files.json
+          jq -e '.files["index.html"] and .files["js/app.js"] and .files["vendor/leaflet/leaflet.js"]' files.json
 
       - name: Upload site artifact
         uses: actions/upload-pages-artifact@v3

@@ -15,7 +15,8 @@ require('../js/sats.js');
 require('../js/attitude.js');
 require('../js/ar.js');
 require('../js/update.js');
-const { Geo, Elevation, Parse, Sky, Groups, Sats, ARView, Attitude, Updater, SampleData } = globalThis;
+require('../js/offline.js');
+const { Geo, Elevation, Parse, Sky, Groups, Sats, ARView, Attitude, Updater, Offline, SampleData } = globalThis;
 
 let pass = 0, fail = 0;
 function ok(name, cond) {
@@ -1192,6 +1193,126 @@ async function runParseTests() {
     ok('背面高軌偏離 → 照得到', Sats.isSunlit({ x: -42000, y: 7000, z: 0 }, sunX) === true);
   }
 
+  await offlineTests();
+
   console.log(`\n結果：${pass} 通過，${fail} 失敗`);
   process.exit(fail ? 1 : 0);
+}
+
+// 沒有訊號也打得開：sw.js 寫錯的話 App 會整個打不開，所以每條路都要測
+async function offlineTests() {
+  const fs = require('fs'), path = require('path'), vm = require('vm');
+  const root = path.join(__dirname, '..'), read = (f) => fs.readFileSync(path.join(root, f), 'utf8');
+  const HOME = 'https://x.test/app/';
+  const fakeCaches = () => {
+    const boxes = new Map(), full = (u) => new URL(u, HOME).href, c = { touched: 0 };
+    c.keys = async () => { c.touched++; return [...boxes.keys()]; };
+    c.has = async (n) => boxes.has(n);
+    c.delete = async (n) => boxes.delete(n);
+    c.open = async (n) => {
+      if (!boxes.has(n)) boxes.set(n, new Map());
+      const m = boxes.get(n);
+      return { m, match: async (u) => (m.has(full(u)) ? m.get(full(u)).clone() : undefined), put: async (u, r) => { m.set(full(u), r); } };
+    };
+    return c;
+  };
+  const copyOf = async (c, build, whole = true) => {
+    const b = await c.open('vrmap-copy-' + build);
+    await b.put('index.html', new Response('備份首頁 ' + build));
+    await b.put('js/app.js', new Response('備份程式 ' + build));
+    if (whole) await b.put('ready', new Response(build));
+  };
+
+  console.log('sw — 連不上網路時用備份');
+  {
+    const run = async (url, { net, caches = fakeCaches(), mode = 'navigate', method = 'GET', late = false }) => {
+      const on = {}, timers = [];
+      vm.runInNewContext(read('sw.js'), {
+        self: { location: new URL(HOME + 'sw.js'), addEventListener: (k, f) => { on[k] = f; }, skipWaiting() {} },
+        caches, fetch: net, URL, setTimeout: (f, ms) => { timers.push(ms); if (late) setImmediate(f); },
+      });
+      let p = null;
+      on.fetch({ request: { url: new URL(url, HOME).href, mode, method }, respondWith: (x) => { p = x; } });
+      const r = p && await p.then((x) => x.text(), () => '連不上');
+      return { r, timers, caches };
+    };
+    const online = async () => new Response('網路上的'), down = async () => { throw new TypeError('Load failed'); };
+    const c = fakeCaches();
+    await copyOf(c, 'aaaaaaa'); await copyOf(c, 'bbbbbbb', false); c.touched = 0;
+    const a = await run('', { net: online, caches: c });
+    ok('有網路：一律用網路上的，完全不碰備份', a.r === '網路上的' && c.touched === 0);
+    ok('斷線：用完整的那份備份（存到一半的不算）', (await run('', { net: down, caches: c })).r === '備份首頁 aaaaaaa');
+    ok('伺服器出錯也用備份', (await run('', { net: async () => new Response('x', { status: 500 }), caches: c })).r === '備份首頁 aaaaaaa');
+    const stuck = await run('', { net: () => new Promise(() => {}), caches: c, late: true });
+    ok('網路卡住：等 4 秒就用備份', stuck.r === '備份首頁 aaaaaaa' && stuck.timers[0] === 4000);
+    ok('正要換新版時多等一下', (await run('?u=ccccccc', { net: online, caches: c })).timers[0] === 15000);
+    ok('沒有備份時，跟沒有這支程式一樣', (await run('', { net: down })).r === '連不上' && (await run('', { net: online })).r === '網路上的');
+    ok('備份頁面的檔案只從同一份備份拿', (await run('js/app.js?copy=aaaaaaa', { net: online, caches: c, mode: 'no-cors' })).r === '備份程式 aaaaaaa');
+    ok('指名要備份：不等網路；沒有備份才走網路', (await run('?copy=1', { net: online, caches: c })).r === '備份首頁 aaaaaaa' &&
+      (await run('?copy=1', { net: online })).r === '網路上的');
+    const same = { net: online, caches: c, mode: 'cors' };
+    const left = [await run('version.json?t=1', same), await run('files.json?t=1', same), await run('js/app.js?v=1', same),
+      await run('', same), await run('https://tiles.test/1.png', same), await run('', { ...same, mode: 'navigate', method: 'POST' }),
+      await run('docs/x.html', { ...same, mode: 'navigate' })];
+    ok('版本檔、一般檔案、別的網站、別的頁面都不插手', left.every((x) => x.r === null));
+  }
+
+  console.log('offline — 存備份');
+  {
+    const sha = (s) => require('crypto').createHash('sha256').update(s).digest('hex');
+    const site = { 'index.html': '<!DOCTYPE html><html><head><title>x</title></head>', 'js/app.js': 'app();', 'css/style.css': 'a{}' };
+    const list = { build: 'aaaaaaa', files: Object.fromEntries(Object.keys(site).map((k) => [k, sha(site[k])])) };
+    const saved = global.fetch, got = [];
+    let broken = 'css/style.css';
+    global.fetch = async (u) => {
+      const f = String(u).split('?')[0];
+      got.push(f);
+      return new Response(f === 'files.json' ? JSON.stringify(list) : f === broken ? '<html>請登入 Wi-Fi</html>' : site[f]);
+    };
+    const c = global.caches = fakeCaches();
+    await copyOf(c, '0000000');
+    const fails = async (b) => Offline.save(b).then(() => false, () => true);
+    ok('內容不符就不算數，舊備份留著', await fails('aaaaaaa') && !(await (await c.open('vrmap-copy-aaaaaaa')).match('ready')) && await c.has('vrmap-copy-0000000'));
+    broken = ''; got.length = 0;
+    await Offline.save('aaaaaaa');
+    const box = await c.open('vrmap-copy-aaaaaaa'), n = got.filter((f) => f !== 'files.json');
+    ok('下次只補缺的，到齊了才刪舊的', !!(await box.match('ready')) && n.join() === 'css/style.css' && (await c.keys()).join() === 'vrmap-copy-aaaaaaa');
+    ok('備份的首頁有做記號，程式檔原封不動', /^<!DOCTYPE html><html><head><script>window\.APP_COPY = 1;/.test(await (await box.match('index.html')).text()) &&
+      await (await box.match('js/app.js')).text() === 'app();');
+    got.length = 0;
+    await Offline.save('aaaaaaa');
+    ok('已經存好的不再連網', got.length === 0);
+    await copyOf(c, 'fffffff', false);
+    await Offline.save('aaaaaaa');
+    ok('用舊備份開著時，不會刪掉存到一半的新備份', await c.has('vrmap-copy-fffffff') && got.length === 0);
+    ok('網站正在換版（清單是別版的）→ 不存', await fails('ccccccc'));
+    global.fetch = saved; delete global.caches;
+  }
+
+  console.log('index.html — 載入檔案');
+  {
+    const open = (html, search = '') => {
+      const out = [], win = { document: { write: (s) => out.push(s) }, navigator: { serviceWorker: { controller: {} } },
+        location: { search, pathname: '/app/', replace: (u) => { win.went = u; } }, Date,
+        setTimeout: () => { win.waits = (win.waits || 0) + 1; }, clearTimeout() {}, addEventListener: (k, f) => { win['on' + k] = f; } };
+      win.window = win;
+      [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].forEach((m) => vm.runInNewContext(m[1], win));
+      win.files = out.join('').match(/(?:src|href)="[^"]+"/g).map((s) => s.replace(/^\w+="|"$/g, ''));
+      return win;
+    };
+    const load = (html) => open(html).files;
+    const html = read('index.html').replace("'__BUILD__'", "'aaaaaaa'"), files = (l) => l.map((f) => f.split('?')[0]);
+    const net = load(html), copy = load(Offline.mark(html));
+    ok('列出的檔案都存在，js 資料夾裡的也都有列', files(net).every((f) => fs.existsSync(path.join(root, f))) &&
+      fs.readdirSync(path.join(root, 'js')).every((f) => net.some((x) => x.startsWith('js/' + f))));
+    ok('備份開啟時，每個檔案都指名同一份備份', copy.length === net.length && copy.every((f) => f.endsWith('?copy=aaaaaaa')));
+    const rescue = (h, search, started) => { const w = open(h, search); w.APP_OK = started; w.onerror(); return w.went; };
+    ok('程式檔抓不到、新版一啟動就當掉 → 改用備份；已經是備份、或試過了就不再跳', rescue(html) === '/app/?copy=1' &&
+      rescue(html, '?copy=1') === undefined && rescue(Offline.mark(html)) === undefined);
+    ok('順利啟動之後就不再跳', rescue(html, '', true) === undefined && /global\.APP_OK = true/.test(read('js/app.js')));
+    const steps = (search) => { const w = open(html, search); w.APP_STEP(); w.APP_STEP(); return w.waits; };
+    ok('換新版時，檔案陸續有到就繼續等；一般開啟最多等 15 秒', steps('?u=bbbbbbb') === 3 && steps('') === 1);
+    ok('沒有漏網的 script、css 標籤（離線時會抓不到）', !/<script[^>]+src=/.test(html.replace(/<script>[\s\S]*?<\/script>/g, '')) &&
+      !/<link[^>]+stylesheet/.test(html.replace(/<script>[\s\S]*?<\/script>/g, '')));
+  }
 }

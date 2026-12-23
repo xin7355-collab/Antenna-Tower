@@ -27,9 +27,9 @@
    * 連線加上時限。山上訊號很弱時，連線會卡住一分鐘以上才回報失敗，畫面就一直停在「取得中」。
    * use(res) 讀內容的時間也算在內。
    */
-  async function fetchWithin(ms, url, use) {
+  async function fetchWithin(ms, url, use, opts) {
     const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), ms);
-    try { return await use(await fetch(url, { signal: ctl.signal })); }
+    try { return await use(await fetch(url, { ...opts, signal: ctl.signal })); }
     finally { clearTimeout(timer); }
   }
 
