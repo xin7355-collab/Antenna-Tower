@@ -70,7 +70,7 @@
    * @param opts.gps  GPS 剛給的，不是自己輸入的　　opts.stay 只差一點點，地圖不要跳過去
    */
   function setMyLocation(p, opts = {}) {
-    const me = state.me;
+    const me = state.me, stuck = aimHere();
     placeAt(me, p.lat, p.lng);
     // 山上沒有網路就查不到地形高度，仰角會整個算不出來：先用 GPS 的（差個幾十公尺），連上線再換掉
     if (me.alt == null && p.alt != null) { me.alt = Math.round(p.alt); me.altSrc = 'gps'; }
@@ -81,7 +81,8 @@
     reanalyze();
     dropOldSkyline();
     saveState();
-    if (!opts.stay) mapView.focus(me);
+    // 地圖對著我；原本和目標同一點、看不出方向的，就把我和目標都放進畫面
+    if (!opts.stay) { if (stuck && !autoSel) fitFor = state.selectedId; else mapView.focus(me); }
     if (autoSel) autoPick(); else refreshSelected(true);      // 立刻反應
     fillAltitudes(true);
   }
@@ -713,7 +714,7 @@
     if (t && t.type !== 'me') {
       const d = Geo.distance(state.me, t);
       html = d < Geo.SAME_PLACE_M ? (seenHere() ? '📍 你就在這裡，沒有方向可以對準。請選別的目標'
-        : '📍 就在「我的位置」，沒有方向可以對準<button data-act="relocate" class="mini2">我不在這裡，用 GPS 定位</button>')
+        : '📍 「我的位置」也設在這裡，兩個是同一點，所以沒有方向指標<button data-act="relocate" class="mini2">我不在這裡，用 GPS 定位</button>')
         : `${look(Geo.bearing(state.me, t), aimElev(t))}　距離 ${Geo.fmtDistance(d)}`;
     } else if (sky) html = look(sky.az, sky.alt) + (sky.alt < 0 ? '　現在在地平線下，看不到' : '');
     setHtml(document.getElementById('aim-hint'), html);
@@ -753,6 +754,8 @@
     else if (star) turnTo(star.az, star.alt, !opts.refresh || opts.moved);
     mapView.setTargetLine(real ? state.me : null, target);
     render();
+    // 選它就是想知道往哪個方向，偏偏和「我的位置」同一點：多半是位置不對，馬上核對，不必等他開羅盤
+    if (here && !opts.refresh) checkPlace();
 
     const info = document.getElementById('los-status');
     if (!real || here) {
@@ -1053,9 +1056,9 @@
 
   /** AR 畫面上也要講：開著羅盤的人看的是上面，不會捲下來看「我的位置」那一格 */
   function placeNote() {
-    if (checking) return { t: '📍 正在用 GPS 核對你的位置…' };
     const doubt = meDoubt();
-    return doubt && { t: doubt[1], warn: true };
+    if (checking) return { t: '📍 正在用 GPS 核對你的位置…', doubt: !!doubt };
+    return doubt && { t: doubt[1], warn: true, doubt: true };
   }
 
   /** 時刻；不是今天的話加上日期 */
@@ -1080,13 +1083,19 @@
       return ['⚠ 你人不在這裡，方向和距離是從這個位置算的。要換成你站的地方，請按「GPS 定位」。', '⚠ 方向從「我的位置」算，你人不在那裡'];
     }
     if (seenHere()) return null;
-    // 自己加的地點跟我重疊：多半是「我的位置」被設成了那個地點
-    const twin = allTargets().find((t) => t.custom && Geo.distance(me, t) < Geo.SAME_PLACE_M);
+    // 自己加的地點、或現在選的目標跟我重疊：多半是「我的位置」被設成了那個地點
+    const twin = allTargets().find((t) => (t.custom || t.id === state.selectedId) && Geo.distance(me, t) < Geo.SAME_PLACE_M);
     if (twin) return [`⚠ 和「${twin.name}」是同一點。如果你人不在那裡，${tell}`, unsure];
     if (!me.at && Geo.distance(me, S.me) < 1) return [`⚠ 現在用的是範例位置（臺東），${tell}`, unsure];
     const h = me.at ? (Date.now() - (me.seen || me.at)) / 3600e3 : 0;
     return h < FRESH_H ? null
       : [`⚠ 這是 ${h < 48 ? `${Math.round(h)} 小時` : `${Math.round(h / 24)} 天`}前的位置，如果你已經移動，${tell}`, unsure];
+  }
+
+  /** 選的目標就在「我的位置」上：同一點沒有方向，也就沒有指標 */
+  function aimHere() {
+    const t = findEntity(state.selectedId);
+    return !!t && t.type !== 'me' && Geo.distance(state.me, t) < Geo.SAME_PLACE_M;
   }
 
   /** 核對的結果有變：面板和 AR 上的說明一起換 */
@@ -1101,8 +1110,9 @@
     /^(INPUT|TEXTAREA|SELECT)$/.test((document.activeElement || {}).tagName || '');
 
   /**
-   * 開羅盤就是要對準實景，方向一定要從人站的地方算起，所以順便用 GPS 核對一次。以前只用一行字提醒，
-   * 結果我的位置一直停在別的站臺：選那個站臺說「就在你的位置」，選別的方向也不對。
+   * 開羅盤就是要對準實景，方向一定要從人站的地方算起，所以順便用 GPS 核對一次；選的目標就在「我的位置」上時
+   * 也一樣（select），不然永遠沒有指標。以前只用一行字提醒，結果我的位置一直停在別的站臺：選那個站臺說
+   * 「就在你的位置」，選別的方向也不對。
    * 沒有權限或等不到訊號就算了，不要吵人，面板和 AR 上本來就有提醒。
    */
   async function checkPlace() {
@@ -1122,27 +1132,32 @@
    */
   async function settlePlace(p, wait) {
     const me = state.me, key = posKey(me), d = Geo.distance(me, p), since = Date.now(), fit = Geo.comparePlace(me, p);
+    const stuck = aimHere();
     if (fit === 'vague') return;
-    if (fit === 'same' && !(me.gps && d > Math.max(30, p.acc))) {
+    // 差一點點：本來就跟著 GPS 的安靜更新；要對準的正是這一點時也是（定位夠準才算數），人站在旁邊就有方向可以指
+    const nudge = d > Math.max(30, p.acc) && (me.gps || (stuck && p.acc <= 50));
+    if (fit === 'same' && !nudge) {
       me.seen = since;
       keptAt = '';
       saveState();
       refreshSelected();
       return;
     }
-    const auto = me.gps || (!me.at && Geo.distance(me, S.me) < 1);
+    const auto = me.gps || fit === 'same' || (!me.at && Geo.distance(me, S.me) < 1);
     if (!auto && keptAt === key) return;           // 這次開著已經說過不改了，不要再問
     if (!auto) {
       while (wait && engaged()) {
         await new Promise((ok) => setTimeout(ok, 800));
         if (posKey(state.me) !== key || Date.now() - since > 5 * 60e3) return;     // 自己改好了，或拖太久
       }
-      const by = allTargets().map((t) => ({ t, d: Geo.distance(me, t) })).filter((x) => x.d < 200).sort((a, b) => a.d - b.d)[0];
-      const at = by ? `「${by.t.name}」` : '';
+      const by = stuck ? findEntity(state.selectedId)
+        : allTargets().filter((t) => Geo.distance(me, t) < 200).sort((a, b) => Geo.distance(me, a) - Geo.distance(me, b))[0];
+      const at = by ? `「${by.name}」` : '';
       const use = await UI.modal({
         title: `你人不在${at || '「我的位置」'}`, stack: true, cancelValue: false,
-        body: `「我的位置」現在設在${at || ` ${me.lat.toFixed(4)}, ${me.lng.toFixed(4)}`}，GPS 顯示你在離那裡 ${Geo.fmtDistance(d)} 的地方` +
-          `${p.acc > 200 ? `（誤差約 ±${Geo.fmtDistance(p.acc)}）` : ''}。方向和距離都從「我的位置」算起，不改的話，畫面會跟你眼前的對不起來。`,
+        body: `「我的位置」現在設在${at || ` ${me.lat.toFixed(4)}, ${me.lng.toFixed(4)}`}${stuck ? '，和你選的目標是同一點，所以沒有方向指標' : ''}。` +
+          `GPS 顯示你在離那裡 ${Geo.fmtDistance(d)} 的地方${p.acc > 200 ? `（誤差約 ±${Geo.fmtDistance(p.acc)}）` : ''}。` +
+          (stuck ? '改用現在的位置，指標就會出現。' : '方向和距離都從「我的位置」算起，不改的話，畫面會跟你眼前的對不起來。'),
         buttons: [{ label: '改用我現在的位置', value: true, kind: 'primary' },
           { label: at ? `不改，我要看從${at}出發的方向` : '不改，繼續用設定的位置', value: false }],
       });
@@ -2147,6 +2162,7 @@
     // 羅盤方位 → 地圖（我的位置扇形、方向跟隨旋轉）
     onHeading: (h) => { if (mapView.setHeading) mapView.setHeading(h); },
     onSensorOn: () => checkPlace(),
+    onRelocate: (e) => locateMe(e),
     onSensorOff: () => { if (mapView.setFollow) mapView.setFollow(false); },
     // 地圖上的指北針：北朝上 ⇄ 方向跟隨（需要羅盤，沒開就順便開）
     onCompassTap: async () => {
@@ -2219,7 +2235,7 @@
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) return;
       retry();
-      if (arView.usingSensor) checkPlace();                     // 放進口袋走了一段再拿出來
+      if (arView.usingSensor || aimHere()) checkPlace();        // 放進口袋走了一段再拿出來
     });
     // 沿用上次存下來的輪廓時要講清楚，免得以為是這次算的
     if (state.skyline) {

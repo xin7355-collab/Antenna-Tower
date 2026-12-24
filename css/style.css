@@ -260,6 +260,9 @@ body { display: flex; flex-direction: column; background: #0e1116; color: #e8ecf
 .ar-aimhud .hud-locked { margin-top: 3px; font-weight: 800; color: #7dffb0; }
 .ar-aimhud .hud-note { margin-top: 4px; font-size: 11px; color: #a9b7c5; white-space: normal; }
 .ar-aimhud .hud-warn { font-size: 12px; font-weight: 600; color: #ffb35c; }
+/* HUD 整塊不擋觸控，只有這顆可以按 */
+.hud-fix { pointer-events: auto; min-height: 40px; margin: 7px 0 2px; padding: 6px 16px; border: 0; border-radius: 8px;
+  background: #2f6fff; color: #fff; font-size: 13px; font-weight: 700; cursor: pointer; }
 
 .ar-aim { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 

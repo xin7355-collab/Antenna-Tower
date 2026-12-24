@@ -164,7 +164,8 @@
         <div class="ar-labels"></div>
         <svg class="ar-aim" preserveAspectRatio="none"></svg>
         <div class="ar-crosshair">+</div>
-        <div class="ar-aimhud" style="display:none"></div>
+        <div class="ar-aimhud" style="display:none"><div class="hud-text"></div>
+          <button class="hud-fix" style="display:none">我不在這裡，用 GPS 定位</button></div>
         <div class="ar-dir" style="display:none"></div>
         <div class="ar-readout"></div>
         <div class="ar-controls">
@@ -184,13 +185,15 @@
       this.$aim = this.root.querySelector('.ar-aim');
       this.$readout = this.root.querySelector('.ar-readout');
       this.$aimhud = this.root.querySelector('.ar-aimhud');
+      this.$hudText = this.root.querySelector('.hud-text');
+      this.$fix = this.root.querySelector('.hud-fix');
       this.$dir = this.root.querySelector('.ar-dir');
       this.$cam = this.root.querySelector('.ar-cam');
 
       // 桌機拖曳 + 點擊對準
       // 控制列的按鈕也在 root 裡，若讓它們啟動拖曳，手指稍微移動就會被判成
       // 轉視角而吃掉點擊 —— 這正是「按相機/羅盤有時沒反應」的原因。
-      const isUI = (e) => !!(e.target && e.target.closest && e.target.closest('.ar-controls'));
+      const isUI = (e) => !!(e.target && e.target.closest && e.target.closest('.ar-controls, .hud-fix'));
       let drag = null, moved = 0;
       const down = (x, y) => { drag = { x, y, h: this.heading, p: this.pitch }; moved = 0; };
       const move = (x, y) => {
@@ -256,6 +259,8 @@
         if (global.UI && UI.bindTap) UI.bindTap(el, fn);
         else el.onclick = fn;
       };
+      // 開著羅盤時 HUD 的文字每一格都重寫，所以這顆按鈕放在文字外面，不然按到一半就被換掉了
+      bindBtn(this.$fix, (e) => { if (this.h.onRelocate) this.h.onRelocate(e); });
       this.$sensorBtn = this.root.querySelector('[data-act="sensor"]');
       bindBtn(this.$sensorBtn, () => {
         if (this.usingSensor) this.disableSensor(); else this.enableSensor();
@@ -947,6 +952,8 @@
     _paintAimHud(aim, proj) {
       const W = this.root.clientWidth, H = this.root.clientHeight;
       const here = !!aim && aim.dist != null && aim.dist < Geo.SAME_PLACE_M;
+      const note = this.state.placeNote, lost = here && !!note && note.doubt;   // 沒有確認過人真的在那裡：多半是「我的位置」不對
+      this.$fix.style.display = lost ? '' : 'none';
       const status = this._sensorNote(!!aim, here), on = this.usingSensor;
       const layout = [W, H, on, this.camOn, this.isFullscreen, status];     // 會影響版面大小的條件
       if (!aim && !status) {
@@ -956,7 +963,7 @@
       }
       const show = (html, key) => {
         this.$aimhud.style.display = 'block';
-        this.$aimhud.innerHTML = html + status;
+        this.$hudText.innerHTML = html + status;
         const b = this._arrowBand(H, [...layout, ...key].join('|'));
         this._blocks.push(b.hud, b.ctl);
         return b;
@@ -965,12 +972,14 @@
       const name = esc(aim.name);
       // 目標就在我的位置上：沒有「哪個方向」可言。硬算會變成方位 0°、仰角 90°，
       // 叫人對著天頂轉，看起來就像羅盤壞掉。
+      // 也要說出為什麼、怎麼辦：以前只寫「請點選其他站臺」，使用者問「為何小雪山沒有指標」。
       if (here) {
         this.$dir.style.display = 'none';
-        show(`<div class="hud-name">📍 ${name} 就在你的位置</div>` +
+        show(`<div class="hud-name">📍 ${lost ? `「我的位置」也設在「${name}」` : `你就在「${name}」`}</div>` +
           (on ? `<div class="hud-row">手機朝向 <b>${Math.round(this.heading) % 360}° ${Geo.compass8(this.heading)}</b>` +
             `　仰角 <b>${deg1(this.pitch)}°</b></div>` : '') +
-          `<div class="hud-note">沒有方向可以對準，請點選其他站臺或山峰</div>`, [aim.id, aim.name, 'here']);
+          `<div class="hud-note">${lost ? '兩個是同一點，所以沒有方向指標' : '沒有方向可以對準，請點選其他站臺或山峰'}</div>`,
+        [aim.id, aim.name, 'here', lost]);
         return;
       }
       const known = aim.el != null, el = known ? aim.el : this.pitch;
@@ -1033,11 +1042,11 @@
 
     /** HUD 底部的一行說明：目前的方位可不可以相信。hasAim：有沒有選目標；here：目標就在我的位置上 */
     _sensorNote(hasAim, here) {
-      const place = this.state.placeNote;
+      const note = this.state.placeNote, place = here && note && note.warn ? null : note;   // 就在原地時 HUD 已經寫明白了
       let t = '', warn = true;
       if (!this.usingSensor) {
         if (this.camOn) t = '⚠ 羅盤還沒開，標籤不會對到實景，請按 🧭 羅盤';
-        else if (here) t = place && place.warn ? place.t : '';
+        else if (here) { t = place ? place.t : ''; warn = false; }
         else if (hasAim && this.touch) { t = '按 🧭 羅盤，就會帶你轉過去'; warn = false; }
       } else if (!this._gotOrient) t = '等待感測器資料…';
       else if (this._relative) t = '⚠ 此裝置沒有電子羅盤，方位僅供參考';
