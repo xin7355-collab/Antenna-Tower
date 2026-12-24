@@ -257,6 +257,7 @@
     arView.render(state);
     renderPanel();
     renderEditor();
+    if (draft.open) renderDraft();
     renderGroupFilter();
     updateCoverage();
   }
@@ -280,7 +281,6 @@
     } else {
       t.group = sel.value;
     }
-    showGroupsOf([t]);          // 換到隱藏中的群組就把它打開，否則正在編輯的東西會從畫面上消失
     return true;
   }
 
@@ -290,9 +290,15 @@
     if (panel) panel.scrollTop += el.getBoundingClientRect().top - panel.getBoundingClientRect().top - 8;
   }
 
+  /** 看不到全部的時候才捲過去 */
+  function reveal(el) {
+    const r = el.getBoundingClientRect(), p = el.closest('.panel').getBoundingClientRect();
+    if (r.top < p.top || r.bottom > p.bottom) scrollPanelTo(el);
+  }
+
   /**
-   * 新增後把編輯器帶到眼前。桌機順便把游標放進名稱欄；手機不要 —— 鍵盤會蓋住
-   * 剛新增的結果，而且 iOS 不會自己離開輸入框，會讓 App 一直以為你在打字。
+   * 把編輯器帶到眼前。桌機順便把游標放進名稱欄；手機不要 —— 鍵盤會蓋住內容，
+   * 而且 iOS 不會自己離開輸入框，會讓 App 一直以為你在打字。
    */
   function revealEditor() {
     setTimeout(() => {
@@ -306,21 +312,32 @@
   /** 目標的天線離地高（沒填就是預設值；山峰、標註沒有塔）。規則只在 Geo.targetTopAlt 一處 */
   const antOf = (t) => Geo.targetTopAlt({ type: t.type, antenna: t.antenna, alt: 0 }, state.settings.tgtAntenna);
 
+  /** 「採用的高度」說明（海拔已知時） */
+  function heightText(t) {
+    const top = Math.round(Geo.targetTopAlt(t, state.settings.tgtAntenna));
+    return t.type === 'marker' ? `海拔 <b>${top} m</b>`
+      : `目前採用高度：<b>${top} m</b>（${Geo.usesTrueAlt(t) ? '真實高度優先' : `海拔 ${t.alt} + 天線 ${antOf(t)}`}）`;
+  }
+
+  const listOf = (type) => (type === 'marker' ? state.markers : state.stations);
+  const kindOf = (type) => (type === 'marker' ? '標註' : '站臺');
+  const apart = (d) => (d < 1 ? '同一點' : `相距 ${Geo.fmtDistance(d)}`);
+
   /** 編輯器裡的「高度＋離我多遠」說明；海拔不知道時講清楚並給重查 */
   function editorInfo(t) {
     const d = Geo.distance(state.me, t), b = Geo.bearing(state.me, t);
     const where = d < Geo.SAME_PLACE_M ? '就在「我的位置」'
       : `距我 ${Geo.fmtDistance(d)}　·　${Math.round(b)}° ${Geo.compass8(b)}`;
+    const same = Parse.lookAlikes(listOf(t.type), t).near, twin = same.find((x) => !x.freqDiffers) || same[0];
+    const dup = !twin ? '' : twin.freqDiffers ? `<br>同一個地方還有「${esc(twin.t.name)}」（${twin.t.freqMHz} MHz）`   // 頻率不同是正常的
+      : `<br><span class="warn">⚠ 和「${esc(twin.t.name)}」在同一個地方（${apart(twin.d)}），如果是重複的，可以刪掉其中一個</span>`;
     let alt;
-    if (Geo.altKnown(t)) {
-      const top = Math.round(Geo.targetTopAlt(t, state.settings.tgtAntenna));
-      alt = t.type === 'marker' ? `海拔 <b>${top} m</b>`
-        : `目前採用高度：<b>${top} m</b>（${Geo.usesTrueAlt(t) ? '真實高度優先' : `海拔 ${t.alt} + 天線 ${antOf(t)}`}）`;
-    } else if (state.altFail.has(t.id)) {
+    if (Geo.altKnown(t)) alt = heightText(t);
+    else if (state.altFail.has(t.id)) {
       alt = '<span class="warn">⚠ 查不到海拔（沒有網路，或地形服務沒回應）。可以自己填，或</span>' +
         '<button data-act="realt" class="mini2">重查海拔</button>';
     } else alt = '⏳ 海拔查詢中…';
-    return `${alt}<br>${where}`;
+    return `${alt}<br>${where}${dup}`;
   }
 
   /** 就地更新編輯器裡會變的部分；內容沒變就不動，免得按到一半的按鈕被換掉 */
@@ -381,7 +398,7 @@
       UI.toast(`已移動「${t.name}」`, 'ok');
     };
     onTap(btnId, go);
-    inp.onkeydown = (e) => { if (e.key === 'Enter') { inp.blur(); go(); } };
+    inp.onkeydown = (e) => { if (UI.isEnter(e)) { inp.blur(); go(); } };
   }
 
   /**
@@ -426,7 +443,7 @@
       `<label>名稱<input data-f="name" type="text" value="${esc(t.name)}"></label>` +
       `<label>海拔(m)<input data-f="alt" type="number" value="${t.alt != null ? t.alt : ''}"></label>` +
       `<label>天線(m)<input data-f="antenna" type="number" placeholder="預設 ${state.settings.tgtAntenna}" value="${t.antenna != null ? t.antenna : ''}"></label>` +
-      `<label>頻率(MHz)<input data-f="freqMHz" type="number" step="0.001" placeholder="用上面選的" value="${t.freqMHz || ''}"></label>` +
+      `<label>頻率(MHz)<input data-f="freqMHz" type="number" step="0.001" placeholder="預設 ${state.settings.freqMHz}" value="${t.freqMHz || ''}"></label>` +
       `<label>緯度<input data-f="lat" type="number" step="0.0001" value="${t.lat.toFixed(5)}"></label>` +
       `<label>經度<input data-f="lng" type="number" step="0.0001" value="${t.lng.toFixed(5)}"></label>` +
       `<label class="ed-wide">群組<select id="ed-group">${groupOptionsHtml(Groups.groupIdOf(t))}</select></label>` +
@@ -449,6 +466,7 @@
     const grpSel = document.getElementById('ed-group');
     if (grpSel) grpSel.onchange = async () => {
       if (!await applyGroupChange(t, grpSel)) return;
+      showGroupsOf([t]);        // 換到隱藏中的群組就把它打開，否則正在編輯的東西會從畫面上消失
       saveState(); refreshSelected();
     };
     bindMove(t, 'ed-movecoord', 'ed-movebtn');
@@ -512,6 +530,7 @@
     const mg = document.getElementById('ed-mgroup');
     if (mg) mg.onchange = async () => {
       if (!await applyGroupChange(t, mg)) return;
+      showGroupsOf([t]);
       saveState(); refreshSelected();
     };
     bindMove(t, 'ed-mmovecoord', 'ed-mmovebtn');
@@ -675,6 +694,7 @@
         : `${look(Geo.bearing(state.me, t), aimElev(t))}　距離 ${Geo.fmtDistance(d)}`;
     } else if (sky) html = look(sky.az, sky.alt) + (sky.alt < 0 ? '　現在在地平線下，看不到' : '');
     setHtml(document.getElementById('aim-hint'), html);
+    document.getElementById('btn-edit').hidden = !t || (t.type !== 'station' && t.type !== 'marker');
   }
 
   /** 目標選單下面那一行路徑結果；空字串 = 不顯示 */
@@ -947,6 +967,8 @@
       if (a && a.losClear) { const m = linkMargin(a); if (m > bestM) { bestM = m; best = t.id; } }
     });
 
+    const twins = new Set([...Parse.twinIds(state.stations), ...Parse.twinIds(state.markers)]);
+
     // 群組內：站臺依路徑品質排序（已分析者），山峰/標註依距離
     const sortInGroup = (a, b) => {
       if (a.type === 'station' && b.type === 'station') return rankScore(b) - rankScore(a);
@@ -966,7 +988,8 @@
       const sel = t.id === state.selectedId ? ' sel' : '';
       const ico = t.type === 'station' ? '📡' : t.type === 'marker' ? (t.icon || '📌') : '⛰️';
       const customCls = t.custom ? ' tgt-custom' : '';
-      const customBadge = t.custom ? '<b class="b-custom">自訂</b>' : '';
+      const customBadge = (t.custom ? '<b class="b-custom">自訂</b>' : '') +
+        (twins.has(t.id) ? '<b class="b-marg" title="同一個地方還有另一個">重複？</b>' : '');
       // 「0 m · 0° 北」看起來像壞掉，同一點就直接說；海拔不知道也不要寫成 0
       const where = dist < Geo.SAME_PLACE_M ? '就在「我的位置」'
         : `${Geo.fmtDistance(dist)} · ${Math.round(brg)}° ${Geo.compass8(brg)}`;
@@ -1359,6 +1382,7 @@
     pick.onchange = () => { const id = pick.value; pick.blur(); select(id || null); };
     pick.onblur = () => renderPanel();              // 開著選單時跳過的更新，現在補上
     onTap('btn-path', () => scrollPanelTo(document.querySelector('.los-box')));
+    onTap('btn-edit', revealEditor);
     onTap('group-filter', (e) => toggleGroup(e.target.closest('.gf').dataset.g), (e) => !!e.target.closest('.gf'));
 
     // 天文層
@@ -1457,7 +1481,7 @@
       }
     };
     onTap('btn-sat-add', satAdd);
-    satInp.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); satInp.blur(); satAdd(); } };
+    satInp.onkeydown = (e) => { if (UI.isEnter(e)) { e.preventDefault(); satInp.blur(); satAdd(); } };
     const reselect = () => { reanalyze(); saveState(); refreshSelected(); };
     document.getElementById('opt-freq').onchange = (e) => {
       state.settings.freqMHz = parseFloat(e.target.value) || 145.7;
@@ -1494,11 +1518,14 @@
     // 按鍵盤的「換行」就會把我的位置搬走，再新增就變成距離 0）
     onTap('btn-locate', locateMe);
     onTap('btn-mecoord', async () => {
-      const v = await UI.ask('設定我的位置', '', '例如 22.755, 121.145', {
-        body: '貼上你所在地點的座標。之後所有距離、方位、仰角都從這裡算起。',
-        okLabel: '設為我的位置',
+      // 這顆按鈕在最上面，想加站臺的人也會按到。貼完才發現不對的話，直接轉去新增，不用重貼
+      const v = await UI.modal({
+        title: '設定我的位置', input: '', placeholder: '例如 22.755, 121.145', stack: true, cancelValue: null,
+        body: '貼上「你人在哪裡」的座標，之後所有距離、方位、仰角都從這裡算起。如果這是站臺的座標，請按「新增成站臺」。',
         check: (x) => (Parse.parseLatLng(x) ? '' : Parse.coordProblem(x) || '請先貼上座標'),
+        buttons: [{ label: '設為我的位置', kind: 'primary' }, { label: '新增成站臺', map: (x) => ({ add: x }) }, { label: '取消', value: null }],
       });
+      if (v && v.add) { startWith(v.add, 'station'); return; }
       const ll = v && Parse.parseLatLng(v);
       if (!ll) return;
       setMyLocation(ll.lat, ll.lng);
@@ -1507,21 +1534,7 @@
     onTap('los-status', locateMe, (e) => !!e.target.closest('[data-act="relocate"]'));
     onTap('editor', () => fillAltitudes(true), (e) => !!e.target.closest('[data-act="realt"]'));
 
-    // 新增：先看到位置、海拔、距離，確認沒貼錯再加
-    const addInp = document.getElementById('paste-coord');
-    addInp.oninput = previewAdd;
-    // 換行只收鍵盤，不動任何資料；要加成站臺還是標註由下面的按鈕決定
-    addInp.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); addInp.blur(); } };
-    onTap('btn-addstation', () => addFromInput('station'));
-    onTap('btn-addmarker', () => addFromInput('marker'));
-    onTap('btn-pickmap', pickOnMap);
-    onTap('btn-fillgps', async () => {
-      const p = await locate('btn-fillgps');
-      if (!p) return;
-      addInp.value = `${p.lat.toFixed(6)}, ${p.lng.toFixed(6)}`;
-      previewAdd();
-    });
-    previewAdd();
+    bindAddForm();
 
     syncControls();
 
@@ -1531,6 +1544,7 @@
 
   /** 切換 AR／地圖分頁 */
   function showTab(id) {
+    lowerPanel();
     document.querySelectorAll('.tab').forEach((x) => x.classList.toggle('on', x.dataset.view === id));
     document.querySelectorAll('.view').forEach((x) => x.classList.toggle('on', x.id === id));
     if (id === 'view-map') setTimeout(() => mapView.onShown(state.me), 60);
@@ -1595,8 +1609,8 @@
       if (d.me) { delete state.me.altSrc; delete state.me.at; Object.assign(state.me, d.me); }
       if (d.settings) Object.assign(state.settings, Parse.cleanSettings(d.settings, defaults()));
     }
-    const idsOf = (list) => list.map((x) => x.id), hadMk = replace ? [] : state.markers;
-    const st = Parse.mergePlaces(replace ? [] : state.stations, d.stations, [...reservedIds(), ...idsOf(hadMk)]);
+    const idsOf = (list) => list.map((x) => x.id), hadMk = replace ? [] : state.markers, hadSt = replace ? [] : state.stations;
+    const st = Parse.mergePlaces(hadSt, d.stations, [...reservedIds(), ...idsOf(hadMk)]);
     const mk = Parse.mergePlaces(hadMk, d.markers, [...reservedIds(), ...idsOf(st.list)]);
     state.stations = st.list; state.markers = mk.list;
     [state.me, ...state.stations, ...state.markers].forEach(adoptAlt);
@@ -1611,7 +1625,11 @@
     if (replace) { state.targetId = null; autoPick(); mapView.focus(state.me); } else refreshSelected();
     fillAltitudes(true);      // 檔案裡沒寫海拔的，自動補查
     const n = st.added + mk.added, dup = st.dup + mk.dup;
-    const notes = (dup ? `${dup} 筆本來就有，略過。` : '') + (d.skipped ? `${d.skipped} 筆沒有可用的座標，沒有匯入。` : '');
+    // 名稱寫法不同、座標差一點點的不會自動略過，但要講，不然清單上同一個站臺會有兩筆
+    const twins = [[hadSt, st], [hadMk, mk]].flatMap(([had, now]) => now.list.slice(had.length).filter((t) =>
+      Parse.lookAlikes(had.filter((x) => Math.abs(x.lat - t.lat) < 0.002), t).near.some((x) => !x.freqDiffers))).map((t) => `「${t.name}」`);
+    const notes = (dup ? `${dup} 筆本來就有，略過。` : '') + (d.skipped ? `${d.skipped} 筆沒有可用的座標，沒有匯入。` : '') +
+      (twins.length ? `有 ${twins.length} 筆和原本的在同一個地方，可能重複：${twins.slice(0, 8).join('')}${twins.length > 8 ? '等' : ''}。` : '');
     const done = `${replace ? '已換成檔案裡的' : '已加入'} ${st.added} 個站臺${mk.added ? `、${mk.added} 個標註` : ''}`;
     if (notes || !n) UI.alert(n ? '匯入完成' : '沒有加入任何資料', (n ? done + '。' : '') + notes);
     else UI.toast(done, 'ok');
@@ -1664,93 +1682,292 @@
   }
 
   // ---- 新增站臺／標註 ----------------------------------------------------
+  // 座標一有，名稱、高度等欄位就出現在同一個框裡，填好按「新增」才加進清單，重複的也在這時候提醒。
+  // 以前是先新增、再捲到下面另一個框改名稱和高度，使用者反映怪怪的。
+  const $ = (id) => document.getElementById(id);
+  const ADD_FIELDS = ['paste-coord', 'add-name', 'add-alt', 'add-antenna', 'add-true', 'add-freq', 'add-note'];
+  const newDraft = () => ({
+    type: 'station', open: false,
+    at: null,                 // 看得懂的座標 { lat, lng }
+    alt: undefined,           // 地形圖查到的海拔：undefined = 查詢中、null = 查不到
+    altMine: false,           // 海拔欄是使用者自己填的
+    group: null, icon: MARKER_ICONS[0],
+    fit: true,                // 加進去之後地圖要移過去看（在地圖上點的不用）
+  });
+  let draft = newDraft();     // 正在填、還沒加進清單的項目
+  let addTimer = null, formTimer = null;
+  let mayRaise = false;       // 離開輸入框之後要不要拉高面板（接著去看地圖就不要）
+
   /** 接著目前最大的編號往下取；用總數會跳號（第一個就叫「站臺 12」），刪除後還會重複 */
   function nextName(prefix, list) {
     const re = new RegExp(`^${prefix} (\\d+)$`);
     return `${prefix} ${1 + list.reduce((n, x) => Math.max(n, +(re.exec(x.name) || [0, 0])[1]), 0)}`;
   }
 
-  /**
-   * 新增站臺或標註。不跳對話框問名字，用預設名建立後在編輯器裡改。
-   * @param opts.fit false = 在地圖上點的，別把剛剛看好的畫面拉走
-   */
-  function addPlace(kind, lat, lng, opts = {}) {
-    const isStation = kind !== 'marker';
-    const list = isStation ? state.stations : state.markers;
-    const t = isStation
-      ? { id: `st-${Date.now()}`, type: 'station', name: nextName('站臺', list), lat, lng, alt: null,
-        antenna: 6, freqMHz: state.settings.freqMHz, custom: true }
-      : { id: `mk-${Date.now()}`, type: 'marker', group: 'mark', icon: '📌', name: nextName('標註', list),
-        lat, lng, alt: null, note: '', custom: true };
-    list.push(t);
+  /** 旁邊已知的地點：300 公尺內的山峰，或 100 公尺內的另一種項目（加站臺時看標註，加標註時看站臺） */
+  function landmark(p, type) {
+    const near = (list, max) => list.map((t) => ({ t, d: Geo.distance(p, t) })).filter((x) => x.d <= max);
+    const hit = [...near(state.peaks, 300), ...near(listOf(type === 'marker' ? 'station' : 'marker'), 100)].sort((a, b) => a.d - b.d)[0];
+    return hit ? hit.t : null;
+  }
+
+  /** 名稱沒填時用什麼：跟座標一起貼上的名稱 > 旁邊已知地點的名稱 > 接著編號 */
+  function defaultName() {
+    const list = listOf(draft.type), by = draft.at && landmark(draft.at, draft.type);
+    return Parse.nameIn($('paste-coord').value) ||
+      (by && !list.some((t) => t.name === by.name) ? by.name : nextName(kindOf(draft.type), list));
+  }
+
+  /** 一個地點的白話說明：座標、海拔、離我多遠、在誰旁邊（by），以及會讓結果看起來很怪的情況 */
+  function placeInfo(p, altTxt, by) {
+    const d = Geo.distance(state.me, p), b = Geo.bearing(state.me, p), here = d < Geo.SAME_PLACE_M;
+    const warn = here ? '這裡就是「我的位置」，加進去距離會是 0、沒有方向可對準'
+      : d > 1000e3 ? '離你非常遠，請確認座標有沒有貼錯' : '';
+    return [`<b>${p.lat.toFixed(5)}, ${p.lng.toFixed(5)}</b>`,
+      [altTxt, here ? '' : `距我 ${Geo.fmtDistance(d)}　·　${Math.round(b)}° ${Geo.compass8(b)}`,
+        by ? `就在「${esc(by.name)}」旁` : ''].filter(Boolean).join('　·　'),
+      warn ? `<span class="warn">⚠ ${warn}</span>` : ''].filter(Boolean).join('<br>');
+  }
+
+  /** 地圖資訊卡的內容。alt：undefined = 查詢中、null = 查不到 */
+  function cardInfo(p, alt) {
+    const by = landmark(p), dup = Parse.lookAlikes(state.stations, p).near[0] ||
+      Parse.lookAlikes(state.markers, { ...p, type: 'marker' }).near[0];
+    return placeInfo(p, alt === undefined ? '海拔查詢中…' : alt === null ? '海拔查不到' : `海拔 ${alt} m`, dup ? null : by) +
+      (dup ? `<br><span class="warn">⚠ 這裡已經有「${esc(dup.t.name)}」（${apart(dup.d)}）</span>` : '');
+  }
+
+  /** 表單目前的內容 → 一筆站臺或標註（還沒加進清單） */
+  function draftEntity() {
+    const d = draft, num = (id) => { const v = parseFloat($(id).value); return isFinite(v) ? v : null; };
+    const mine = d.altMine ? num('add-alt') : null, alt = mine != null ? mine : d.alt != null ? d.alt : null;
+    const t = { id: `${d.type === 'marker' ? 'mk' : 'st'}-${Date.now()}`, type: d.type, group: Groups.groupIdOf(d),
+      name: $('add-name').value.trim() || defaultName(), lat: d.at.lat, lng: d.at.lng, alt, custom: true };
+    if (alt != null) t.altSrc = mine != null ? 'user' : 'dem';
+    if (d.type === 'marker') return { ...t, icon: d.icon, note: $('add-note').value.trim() };
+    [['antenna', 'add-antenna'], ['freqMHz', 'add-freq'], ['trueAlt', 'add-true']]
+      .forEach(([k, id]) => { if (num(id) != null) t[k] = num(id); });       // 沒填的就用預設值
+    return t;
+  }
+
+  /** 查到的海拔填進欄位；自己填過、或正在打字時不動它 */
+  function showAlt() {
+    const inp = $('add-alt'), { alt, altMine } = draft;
+    inp.placeholder = alt === undefined ? '查詢中…' : alt === null ? '查不到，可自己填' : `查到 ${alt}`;
+    if (!altMine && document.activeElement !== inp) inp.value = alt != null ? alt : '';
+  }
+
+  /** 查表單那個地點的海拔。查的途中取消了、或又換了地點，結果就不要 */
+  async function lookAlt() {
+    const d = draft, p = d.at;
+    if (!p) return;
+    d.alt = undefined;
+    showAlt();
+    renderDraft();
+    const [alt] = await lookupAlts([p]);
+    if (draft !== d || d.at !== p) return;
+    d.alt = alt;
+    showAlt();
+    renderDraft();
+  }
+
+  /** 表單裡會跟著內容變的部分：要填哪些欄位、位置說明、重複提醒、採用的高度 */
+  function renderDraft() {
+    const d = draft, isMk = d.type === 'marker';
+    $('add-kind').querySelectorAll('button').forEach((b) => {
+      b.classList.toggle('on', b.dataset.kind === d.type);
+      b.setAttribute('aria-pressed', b.dataset.kind === d.type);
+    });
+    $('add-src').hidden = d.open;
+    $('add-form').hidden = !d.open;
+    if (!d.open) return;
+    $('add-form').querySelectorAll('[data-for]').forEach((el) => { el.hidden = el.dataset.for !== d.type; });
+    $('add-icons').querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.ico === d.icon));
+    setHtml($('btn-add'), isMk ? '📌 新增標註' : '📡 新增站臺');
+    $('btn-add').dataset.kind = d.type;
+    $('add-name').placeholder = `不填就叫「${defaultName()}」`;
+
+    const t = d.at ? draftEntity() : null, by = t && landmark(t, d.type);
+    const same = t ? Parse.lookAlikes(listOf(d.type), t) : { near: [], around: [], named: [] };
+    const near = same.near.length > 0, [named] = same.named;
+    // 標註在附近有別的很正常；同名的那則已經講了，就不用再講一次
+    const dups = near ? same.near : isMk || named ? [] : same.around;
+    if (t) setHtml($('add-preview'), placeInfo(t, '', by));
+    setHtml($('add-dup'), dups.length ? `<span>⚠ ${near ? '這裡' : '附近'}已經有${esc(listDups(dups))}${near ? '' : '，確認一下是不是同一個'}</span>` +
+      `<button data-id="${esc(dups[0].t.id)}" class="mini2">編輯原本的</button>` : '');
+    setHtml($('add-dupname'), named && !near ? `<span>⚠ 已經有同名的「${esc(named.t.name)}」，在 ${Geo.fmtDistance(named.d)} 外</span>` : '');
+
+    let eff = '';
+    if (t && Geo.altKnown(t)) {
+      eff = isMk ? '' : heightText(t);
+      // 差這麼多，多半是少打或多打一個數字（地形圖在尖的山頭本來就會低個幾十公尺）
+      if (d.altMine && d.alt != null && Math.abs(t.alt - d.alt) > 100) {
+        eff += `${eff && '<br>'}<span class="warn">⚠ 地形圖上這裡大約是 ${d.alt} m，請確認海拔沒有打錯</span>`;
+      }
+    } else if (t) {
+      eff = d.alt === null ? '<span class="warn">⚠ 查不到海拔（沒有網路，或地形服務沒回應）。可以自己填；不填的話，有網路時會自動補上。</span>' +
+        '<button data-act="realt" class="mini2">重查海拔</button>' : '⏳ 海拔查詢中…';
+    }
+    setHtml($('add-eff'), eff);
+  }
+
+  /** 「合歡山台」（相距 12 m、145.64 MHz）、… 最多列三個 */
+  function listDups(hits) {
+    return hits.slice(0, 3).map(({ t, d }) => `「${t.name}」（${apart(d)}${t.freqMHz ? `、${t.freqMHz} MHz` : ''}）`).join('、') +
+      (hits.length > 3 ? `等 ${hits.length} 個` : '');
+  }
+
+  const fillGroups = () => { $('add-group').innerHTML = groupOptionsHtml(Groups.groupIdOf(draft)); };
+
+  /** 座標欄有變動：看得懂就打開表單；已經開著就只換地點，填好的名稱、高度都留著 */
+  function onCoord(fromMap) {
+    const raw = $('paste-coord').value, p = Parse.parseLatLng(raw), d = draft, was = d.at;
+    clearTimeout(addTimer);
+    if (p && !d.open) {
+      d.open = true;
+      $('add-antenna').value = state.settings.tgtAntenna;
+      $('add-freq').value = state.settings.freqMHz;
+      fillGroups();
+    }
+    d.at = p && was && p.lat === was.lat && p.lng === was.lng ? was : p;
+    if (d.at !== was) { d.alt = undefined; d.fit = !fromMap; showAlt(); }
+    mapView.setDraft(d.at);
+    if (!d.at) {
+      const why = Parse.coordProblem(raw);
+      setHtml($('add-preview'), raw.trim() ? '…' : d.open ? '座標是空的。貼上新的座標，下面填好的會接著用'
+        : '貼上座標後，名稱、高度等欄位會出現在這裡。也可以連名稱一起貼，如「合歡山 24.142, 121.272」');
+      // 還在打字時別急著說看不懂
+      if (why) addTimer = setTimeout(() => setHtml($('add-preview'), `<span class="warn">✗ ${esc(why)}</span>`), 700);
+    } else if (d.alt === undefined) addTimer = setTimeout(lookAlt, 250);
+    renderDraft();
+  }
+
+  /** 座標是從別處來的（GPS、地圖上點的、設定我的位置時貼的）：填進座標欄，打開表單 */
+  function startWith(text, type, fromMap) {
+    if (type) draft.type = type;
+    if (draft.open) fillGroups();
+    $('paste-coord').value = text;
+    onCoord(fromMap);
+    showForm();
+  }
+
+  const coordText = (p) => `${p.lat.toFixed(6)}, ${p.lng.toFixed(6)}`;
+
+  /** 讓整張表單看得到：直拿手機時把面板拉高（見 css 的 .adding），再捲到新增這一框 */
+  function showForm() {
+    if (!draft.open) return;
+    document.querySelector('.stage').classList.add('adding');
+    const box = $('add-box'), tall = getComputedStyle(box.closest('.panel')).position === 'absolute';
+    if (tall) scrollPanelTo(box); else reveal(box);
+    mapView.setDraft(draft.at, draft.fit);
+  }
+
+  function lowerPanel() {
+    mayRaise = false;
+    document.querySelector('.stage').classList.remove('adding');
+  }
+
+  /** 收起表單並清空：新增完、取消，或把座標刪掉了 */
+  function closeForm() {
+    draft = newDraft();
+    ADD_FIELDS.forEach((id) => { $(id).value = ''; });
+    lowerPanel();
+    onCoord();
+  }
+
+  /** 按下「新增」。這裡已經有、或名稱一樣的，先問清楚再加 */
+  async function addDraft() {
+    if (!draft.at) { UI.alert('還沒新增', Parse.coordProblem($('paste-coord').value) || '請先貼上座標。'); return; }
+    const kind = kindOf(draft.type), same = Parse.lookAlikes(listOf(draft.type), draftEntity());
+    const near = same.near.length > 0, hit = same.near[0] || (draft.type === 'station' && same.named[0]);   // 標註同名很正常（水源、停車場）
+    if (hit) {
+      const how = await UI.modal({
+        title: near ? `這裡已經有${kind}了` : `已經有同名的${kind}`, stack: true, cancelValue: null,
+        body: near ? `${listDups(same.near)}。要再加一個嗎？`
+          : `「${hit.t.name}」在 ${Geo.fmtDistance(hit.d)} 外，${same.around.includes(hit) ? '很可能是同一個。' : '名稱一樣的話，清單和畫面上會分不出來。'}`,
+        buttons: [{ label: `編輯原本的「${hit.t.name}」`, value: 'edit', kind: 'primary' },
+          { label: '還是要新增', value: 'add' }, { label: near ? '取消' : '回去改名稱', value: null }],
+      });
+      if (how === 'edit') { closeForm(); editPlace(hit.t); }
+      if (how !== 'add') return;
+    }
+    const t = draftEntity(), { fit } = draft;      // 對話框開著的時候，海拔可能剛好查到
+    closeForm();
+    addPlace(t, { fit });
+  }
+
+  /** 加進清單並選為目標。opts.fit false = 在地圖上點的，別把剛剛看好的畫面拉走 */
+  function addPlace(t, opts) {
+    listOf(t.type).push(t);
     mapView.hidePick();           // 從面板新增時，地圖上可能還開著另一個地點的卡片
     showGroupsOf([t]);
     saveState();
     if (opts.fit !== false) mapView.focus(t);
     select(t.id, opts);
     fillAltitudes(true);
-    revealEditor();
+    reveal(document.querySelector('.aim-box'));    // 新目標的方位、仰角就在這裡，下面可以接著加下一個
     const d = Geo.distance(state.me, t);
     UI.toast(`已新增「${t.name}」，` + (d < Geo.SAME_PLACE_M ? '就在「我的位置」' : `距我 ${Geo.fmtDistance(d)}`), 'ok');
-    return t;
   }
 
-  /** 一個座標的白話說明，新增前先給使用者確認。alt：undefined=查詢中、null=查不到 */
-  function placeInfo(p, alt) {
-    const d = Geo.distance(state.me, p), b = Geo.bearing(state.me, p), here = d < Geo.SAME_PLACE_M;
-    const near = allTargets().find((t) => Geo.distance(t, p) < Geo.SAME_PLACE_M);
-    const altTxt = alt === undefined ? '海拔查詢中…' : alt === null ? '海拔查不到（加入後會再查）' : `海拔 ${alt} m`;
-    const warn = here ? '這裡就是「我的位置」，加進去距離會是 0、沒有方向可對準'
-      : d > 1000e3 ? '離你非常遠，請確認座標有沒有貼錯'
-      : near && near.type !== 'peak' ? `這裡已經有「${near.name}」` : '';
-    return `<b>${p.lat.toFixed(5)}, ${p.lng.toFixed(5)}</b><br>${altTxt}` +
-      (here ? '' : `　·　距我 ${Geo.fmtDistance(d)}　·　${Math.round(b)}° ${Geo.compass8(b)}`) +
-      (warn ? `<br><span class="warn">⚠ ${UI.esc(warn)}</span>`
-        : near ? `<br>就在「${UI.esc(near.name)}」` : '');
-  }
-
-  let pvSeq = 0, pvTimer = null;
-  function previewAdd() {
-    const el = document.getElementById('add-preview'), raw = document.getElementById('paste-coord').value;
-    const seq = ++pvSeq, ll = Parse.parseLatLng(raw);
-    clearTimeout(pvTimer);
-    if (ll) {
-      el.innerHTML = placeInfo(ll);
-      pvTimer = setTimeout(async () => {
-        const [alt] = await lookupAlts([ll]);
-        if (seq === pvSeq) el.innerHTML = placeInfo(ll, alt);
-      }, 250);
-      return;
-    }
-    el.textContent = raw.trim() ? '…' : '貼上後，這裡會先顯示海拔和距離給你確認';
-    // 還在打字時別急著說看不懂
-    if (raw.trim()) pvTimer = setTimeout(() => { el.innerHTML = `<span class="warn">✗ ${UI.esc(Parse.coordProblem(raw))}</span>`; }, 700);
-  }
-
-  async function addFromInput(kind) {
-    const inp = document.getElementById('paste-coord'), raw = inp.value.trim();
-    const ll = Parse.parseLatLng(raw);
-    if (ll) {
-      inp.value = '';
-      previewAdd();
-      addPlace(kind, ll.lat, ll.lng);
-      return;
-    }
-    if (raw) { UI.alert('還沒新增', Parse.coordProblem(raw)); return; }
-    // 還沒選地點：直接問，不要只閃一句提示
-    const how = await UI.modal({
-      title: `要把${kind === 'marker' ? '標註' : '站臺'}加在哪裡？`,
-      body: '也可以先在輸入框貼上座標，再按一次。', stack: true, cancelValue: null,
-      buttons: [{ label: '🗺️ 在地圖上點選', value: 'map', kind: 'primary' },
-        { label: '📍 我現在的位置（GPS）', value: 'gps' }, { label: '取消', value: null }],
-    });
-    if (how === 'map') pickOnMap();
-    if (how === 'gps') { const p = await locate('btn-fillgps'); if (p) addPlace(kind, p.lat, p.lng); }
+  /** 選取一個既有項目並打開編輯 */
+  function editPlace(t) {
+    showGroupsOf([t]);
+    select(t.id);
+    revealEditor();
   }
 
   function pickOnMap() {
     showTab('view-map');
     mapView.setPickHint(true);
+  }
+
+  function bindAddForm() {
+    const inp = $('paste-coord'), touch = global.matchMedia('(pointer: coarse)');
+    // 座標打完了：手機收鍵盤，剛出現的欄位才看得到；電腦直接跳到名稱
+    const done = () => {
+      if (draft.at && !touch.matches) { showForm(); $('add-name').focus(); } else inp.blur();
+    };
+    inp.oninput = () => onCoord();
+    inp.onpaste = () => setTimeout(() => { if (draft.at) done(); }, 0);
+    ADD_FIELDS.forEach((id) => {                   // 換行只收鍵盤，不會直接新增
+      $(id).onkeydown = (e) => { if (UI.isEnter(e)) { e.preventDefault(); if (id === 'paste-coord') done(); else $(id).blur(); } };
+    });
+    // 鍵盤收起來之後才拉高面板。打字途中不可以動版面：iOS 照原本的位置捲動，畫面會跳掉
+    $('add-box').addEventListener('focusout', () => {
+      clearTimeout(formTimer);
+      mayRaise = true;
+      formTimer = setTimeout(() => {
+        const a = document.activeElement;
+        if (!draft.open || (a && /^(INPUT|SELECT)$/.test(a.tagName))) return;
+        const typed = draft.altMine || ['add-name', 'add-true', 'add-note'].some((id) => $(id).value.trim());
+        if (!inp.value.trim() && !typed) closeForm();          // 只是清掉座標要重貼的，填好的名稱、高度先留著
+        else if (mayRaise && touch.matches && !$('add-box').closest('.adding')) showForm();     // 已經拉高就別再捲，會跳回最上面
+      }, 60);
+    });
+    $('add-alt').oninput = () => { draft.altMine = $('add-alt').value.trim() !== ''; renderDraft(); };
+    $('add-alt').onblur = showAlt;                 // 清空 = 用查到的，填回來給他看
+    ['add-name', 'add-antenna', 'add-true'].forEach((id) => { $(id).oninput = renderDraft; });
+    $('add-group').onchange = () => applyGroupChange(draft, $('add-group'));
+
+    $('add-icons').innerHTML = MARKER_ICONS.map((i) => `<button class="ed-ico" data-ico="${i}">${i}</button>`).join('');
+    $('add-icons').querySelectorAll('button').forEach((b) => onTap(b, () => { draft.icon = b.dataset.ico; renderDraft(); }));
+    $('add-kind').querySelectorAll('button').forEach((b) => onTap(b, () => {
+      draft.type = b.dataset.kind;
+      if (draft.open) fillGroups();
+      renderDraft();
+    }));
+    onTap('btn-pickmap', pickOnMap);
+    onTap('btn-fillgps', async () => { const p = await locate('btn-fillgps'); if (p) startWith(coordText(p)); });
+    onTap('add-dup', (e) => {
+      const t = findEntity(e.target.closest('[data-id]').dataset.id);
+      closeForm();
+      if (t) editPlace(t);
+    }, (e) => !!e.target.closest('[data-id]'));
+    onTap('add-eff', lookAlt, (e) => !!e.target.closest('[data-act="realt"]'));
+    onTap('btn-addcancel', closeForm);
+    onTap('btn-add', addDraft);
+    onCoord();
   }
 
   // ---- 定位 --------------------------------------------------------------
@@ -1821,11 +2038,11 @@
     // 點地圖空白處：先放暫時標記、看清楚再決定，誤觸不會多出一個站臺
     onMapTap: async (lat, lng) => {
       const p = { lat, lng };
-      mapView.showPick(p, placeInfo(p));
+      mapView.showPick(p, cardInfo(p));
       const [alt] = await lookupAlts([p]);
-      mapView.setPickInfo(p, placeInfo(p, alt));      // 期間點了別處或關掉就不理
+      mapView.setPickInfo(p, cardInfo(p, alt));      // 期間點了別處或關掉就不理
     },
-    onPickAdd: (kind, lat, lng) => addPlace(kind, lat, lng, { fit: false }),
+    onPickAdd: (kind, lat, lng) => startWith(coordText({ lat, lng }), kind, true),
     onViewshedClear: () => clearViewshed(),
   };
 
@@ -1843,7 +2060,7 @@
     } catch (err) {
       mapView = { render() {}, drawPath() {}, clearPath() {}, cancelFit() {}, setCoverage() {}, setViewshed() {},
         setSatellites() {}, setHeading() {}, setFollow() {}, setTargetLine() {}, follow: false,
-        showPick() {}, hidePick() {}, setPickInfo() {}, setPickHint() {}, picking: false,
+        showPick() {}, hidePick() {}, setPickInfo() {}, setPickHint() {}, setDraft() {}, picking: false,
         focus() {}, onShown() {}, map: { invalidateSize() {} } };
       const el = document.getElementById('map');
       if (el) el.innerHTML = `<div class="map-fallback">⚠️ 地圖元件未載入（${esc(err.message)}）<br>AR 視角與路徑分析仍可使用。</div>`;
@@ -1857,6 +2074,7 @@
     fillAltitudes(true);
     const retry = () => {
       fillAltitudes(true);
+      if (draft.alt === null) lookAlt();
       if (findEntity(state.selectedId) && !state.analysisById[state.selectedId]) refreshSelected();   // 上次沒網路、分析失敗的
       else renderPanel();                                     // 「幾小時前的位置」這種提醒會隨時間變
     };
@@ -1878,7 +2096,7 @@
     if (global.Updater) {
       Updater.init({
         busy: () => arView.usingSensor || arView.camOn || !!document.querySelector('.ui-modal') ||
-          mapView.picking || !!document.getElementById('paste-coord').value ||      // 新增到一半
+          mapView.picking || draft.open || !!document.getElementById('paste-coord').value ||      // 新增到一半
           /^(INPUT|TEXTAREA|SELECT)$/.test((document.activeElement || {}).tagName || ''),
       });
     }

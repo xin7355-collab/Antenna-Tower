@@ -71,26 +71,47 @@
       </div>
 
       <div class="aim-box">
-        <label class="aim-pick">🎯 目標<select id="target-pick"></select></label>
+        <div class="aim-top">
+          <label class="aim-pick">🎯 目標<select id="target-pick"></select></label>
+          <button id="btn-edit" class="mini2" title="改名稱、高度、頻率，或刪除" hidden>編輯</button>
+        </div>
         <div id="aim-hint" class="aim-hint"></div>
         <div class="aim-row"><span id="aim-path" class="aim-path"></span>
           <button id="btn-path" class="mini2" hidden>看剖面圖</button></div>
       </div>
 
-      <div class="add-box">
-        <div class="add-title">➕ 新增站臺／標註</div>
+      <!-- 新增：選地點 → 名稱、高度等欄位就出現在下面 → 按新增才加進清單 -->
+      <div id="add-box" class="add-box">
+        <div class="add-title">➕ 新增
+          <span id="add-kind" class="seg"><button data-kind="station" class="on">📡 站臺</button><button data-kind="marker">📌 標註</button></span>
+        </div>
         <div class="paste-row">
           <input id="paste-coord" type="text" enterkeyhint="done" autocomplete="off" autocapitalize="off"
             autocorrect="off" spellcheck="false" placeholder="貼上座標，如 23.47, 120.957" />
         </div>
-        <div class="add-src">
+        <div id="add-src" class="add-src">
           <button id="btn-pickmap">🗺️ 在地圖上點選</button>
           <button id="btn-fillgps">📍 填入目前位置</button>
         </div>
         <div id="add-preview" class="add-preview"></div>
-        <div class="paste-btns">
-          <button id="btn-addstation">📡 新增站臺</button>
-          <button id="btn-addmarker">📌 新增標註</button>
+        <div id="add-form" hidden>
+          <div id="add-dup" class="add-dup"></div>
+          <div class="ed-grid">
+            <label class="ed-wide">名稱<input id="add-name" type="text" maxlength="60" enterkeyhint="done" autocomplete="off" /></label>
+            <div id="add-dupname" class="add-dup ed-wide"></div>
+            <label>海拔(m)<input id="add-alt" type="number" inputmode="decimal" /></label>
+            <label data-for="station">天線(m)<input id="add-antenna" type="number" inputmode="decimal" /></label>
+            <label data-for="station" class="ed-wide">真實高度(m)<input id="add-true" type="number" inputmode="decimal" placeholder="選填；有填就用它，不看海拔和天線" /></label>
+            <label data-for="station">頻率(MHz)<input id="add-freq" type="number" inputmode="decimal" step="0.001" /></label>
+            <label>群組<select id="add-group"></select></label>
+            <label data-for="marker" class="ed-wide">備註<input id="add-note" type="text" maxlength="200" enterkeyhint="done" autocomplete="off" placeholder="選填，例如：空曠、南向無遮蔽" /></label>
+          </div>
+          <div id="add-icons" class="ed-icons" data-for="marker"></div>
+          <div id="add-eff" class="ed-eff"></div>
+          <div class="paste-btns">
+            <button id="btn-addcancel">取消</button>
+            <button id="btn-add"></button>
+          </div>
         </div>
       </div>
 

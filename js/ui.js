@@ -67,13 +67,17 @@
     });
   }
 
+  /** 按下換行。注音、倉頡選字時按的 Enter 不算（Safari 選字完才送出，只能用 229 分辨） */
+  const isEnter = (e) => e.key === 'Enter' && !e.isComposing && e.keyCode !== 229;
+
   /**
    * 顯示一個浮層。resolve 由 buttons 的 value 決定，點背景等同取消。
    * @param opts.title   標題
    * @param opts.body    說明文字（可省）
    * @param opts.input   有給就顯示輸入框，值為預設內容
    * @param opts.placeholder 輸入框提示
-   * @param opts.buttons [{ label, value, kind }]，kind: 'primary'|'danger'|''
+   * @param opts.buttons [{ label, value, kind, map }]，kind: 'primary'|'danger'|''
+   *                     沒給 value 的回傳輸入內容；有 map 就回傳 map(輸入內容)，同一格可以有兩種用途
    * @param opts.cancelValue 點背景/Esc 時回傳的值
    * @param opts.check   (輸入內容) → 錯誤說明；有說明就留在原地顯示，不關閉
    * @param opts.stack   true = 按鈕直排（字比較長時）
@@ -111,7 +115,7 @@
         if (spec.value !== undefined) { done(spec.value); return; }
         const err = input && opts.check ? opts.check(input.value) : '';
         if (err) { wrap.querySelector('.ui-err').textContent = err; return; }
-        done(input ? input.value : true);
+        done(!input ? true : spec.map ? spec.map(input.value) : input.value);
       };
 
       wrap.querySelectorAll('.ui-btn').forEach((b) => {
@@ -122,7 +126,7 @@
       bindTap(wrap, () => cancel(), (e) => e.target === wrap);
       const onKey = (e) => {
         if (e.key === 'Escape') { e.preventDefault(); cancel(); }
-        else if (e.key === 'Enter' && input) {
+        else if (isEnter(e) && input) {
           e.preventDefault();
           press((opts.buttons || []).find((b) => b.kind === 'primary') || {});
         }
@@ -170,5 +174,5 @@
     return el;
   }
 
-  global.UI = { modal, ask, confirm, alert, toast, bindTap, esc };
+  global.UI = { modal, ask, confirm, alert, toast, bindTap, isEnter, esc };
 })(typeof window !== 'undefined' ? window : globalThis);

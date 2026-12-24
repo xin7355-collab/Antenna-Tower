@@ -233,6 +233,38 @@ async function runParseTests() {
   ok('代號撞到會換一個', m3.added === 1 && new Set(m3.list.map((t) => t.id)).size === 2 &&
     Parse.mergePlaces([], one, [one[0].id]).list[0].id !== one[0].id);
 
+  console.log('parse — 可能重複的提醒');
+  const HH = [{ id: 'a', name: '合歡山台', lat: 24.1423, lng: 121.2715, freqMHz: 145.64 }, { id: 'b', name: '關山中繼台', lat: 23.2283, lng: 120.9118 },
+    { id: 'c', name: '合歡山二台', lat: 24.1427, lng: 121.2715, freqMHz: 438.5 }];
+  const la = (t) => { const r = Parse.lookAlikes(HH, t); return [r.near.map((x) => x.t.id).join(''), r.named.map((x) => x.t.id).join('')].join('/'); };
+  ok('100 公尺內的都列出來，近的在前', la({ name: '新的', lat: 24.14235, lng: 121.2715 }) === 'ac/' && la({ name: '新的', lat: 24.1429, lng: 121.2715 }) === 'ca/');
+  ok('差一公里就不算同一個地方', la({ name: '新的', lat: 24.1523, lng: 121.2715 }) === '/');
+  const ar = (t) => { const r = Parse.lookAlikes(HH, t); return [r.near.length, r.around.map((x) => x.t.id).join('')].join('/'); };
+  ok('差一兩百公尺：不算同一個地方，但列在附近', ar({ name: '新的', lat: 24.1405, lng: 121.2715 }) === '0/ac' && ar({ name: '新的', lat: 24.1423, lng: 121.2715 }) === '2/' && ar({ name: '新的', lat: 24.1523, lng: 121.2715 }) === '0/');
+  const mk = [{ id: 'p', type: 'marker', name: '停車場', lat: 24.1423, lng: 121.2715 }];
+  ok('標註要很近才算（同一個山頭常有好幾個）', Parse.lookAlikes(mk, { type: 'marker', name: '水源', lat: 24.1428, lng: 121.2715 }).near.length === 0 &&
+    Parse.lookAlikes(mk, { type: 'marker', name: '水源', lat: 24.14235, lng: 121.2715 }).near.length === 1);
+  const tw = (l) => [...Parse.twinIds(l)].sort().join('');
+  ok('清單裡彼此重複的：同一個地方、頻率沒有不同', tw(HH) === '' && tw([...HH, { id: 'd', name: '另一個', lat: 24.1424, lng: 121.2716 }]) === 'acd' &&
+    tw([...HH, { id: 'e', name: 'x', lat: 23.2283, lng: 120.9122, freqMHz: 145.7 }]) === 'be' && tw([]) === '');
+  ok('同經度差很遠、同緯度差很遠都不算', tw([{ id: 'a', lat: 24, lng: 121 }, { id: 'b', lat: 24, lng: 121.002 }, { id: 'c', lat: 24.002, lng: 121 }]) === '');
+  ok('名稱一樣但在別的地方也提醒（台／臺、空白、全形都算一樣）', la({ name: '關山 中繼臺', lat: 24.9, lng: 121.3 }) === '/b' &&
+    Parse.lookAlikes([{ id: 'x', name: 'Ａ１站', lat: 23, lng: 121 }], { name: 'a1站', lat: 24, lng: 121 }).named.length === 1);
+  ok('自己不算、沒有名稱也不算', la(HH[1]) === '/' && la({ name: '', lat: 24.9, lng: 121.3 }) === '/' && Parse.lookAlikes(null, HH[0]).near.length === 0);
+  const fr = (f) => Parse.lookAlikes([HH[0]], { name: 'x', lat: 24.1423, lng: 121.2715, freqMHz: f }).near[0].freqDiffers;
+  ok('頻率確定不同才標記；有一邊沒填不算', fr(438.5) === true && fr(145.64) === false && fr(undefined) === false && fr('') === false);
+  const names = [['合歡山中繼台 24.1421, 121.2760', '合歡山中繼台'], ['站1 23.47 120.95', '站1'], ['合歡山（24.1421, 121.2760）', '合歡山'],
+    ['合歡山 座標：24.1421, 121.2760', '合歡山'], ['名稱：關山台　北緯23度13分42秒 東經120度54分42秒', '關山台'], ['Taipei 101 25.0339,121.5645', 'Taipei 101'],
+    ['STATION 24.1421,121.2760', 'STATION'], ['中興村架設位置 22.758,121.149', '中興村架設位置'],
+    ['https://www.google.com/maps/place/%E5%90%88%E6%AD%A1%E5%B1%B1/@24.1421,121.276,15z', '合歡山']];
+  const noName = ['24.1421, 121.2760', '23.4, 120.957', 'N24.1421 E121.2760', '北緯24度8分31秒，東經121度16分33秒', 'Lat: 24.1421 Lng: 121.2760', '座標:24.1421,121.2760',
+    '經度121.2760 緯度24.1421', '我的位置 24.1421,121.2760', '23°28\'12"N 120°57\'26"E', '-23.47, -120.95', 'geo:24.1421,121.276', 'https://maps.google.com/?q=24.1421,121.276',
+    'https://www.google.com/maps/place/23%C2%B028\'12.0%22N+120%C2%B057\'26.0%22E/@23.47,120.957,17z', 'https://www.google.com/maps/place/%E5%90/@24.1421,121.276,15z', '', null];
+  const nameBad = names.filter(([s, w]) => Parse.nameIn(s) !== w).concat(noName.filter((s) => Parse.nameIn(s) !== '').map((s) => [s, '']));
+  nameBad.forEach(([s, w]) => console.log('      名稱錯誤：', JSON.stringify(s), '→', JSON.stringify(Parse.nameIn(s)), '應為', JSON.stringify(w)));
+  ok('連名稱一起貼：取得出名稱，只有座標時不會亂取', !nameBad.length);
+  ok('上面這些座標本身都讀得到', names.every(([s]) => Parse.parseLatLng(s)));
+
   console.log('parse — 萬用座標');
   const coordCases = [
     ['23.47, 120.957', 23.47, 120.957],

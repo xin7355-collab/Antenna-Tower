@@ -13,7 +13,7 @@ node test/geo.test.js         # 執行單元測試（無相依）
 ## 程式結構
 - `js/geo.js` 地理/RF 數學（含 targetTopAlt 目標有效高度）
 - `js/elevation.js` 高程/遮蔽/繞射/涵蓋/天際線輪廓
-- `js/parse.js` 匯入解析（JSON/CSV/GPX + 萬用座標）、資料清理與合併
+- `js/parse.js` 匯入解析（JSON/CSV/GPX + 萬用座標）、資料清理與合併、重複判斷
 - `js/sky.js` 天文/星座/衛星　·　`js/sats.js` 多衛星追蹤（TLE+SGP4）
 - `js/groups.js` 地點群組　·　`js/ui.js` 對話框/提示
 - `js/attitude.js` 手機姿態（感測器事件 → 方位/仰角/傾斜）
@@ -39,6 +39,7 @@ node test/geo.test.js         # 執行單元測試（無相依）
   再執行，否則換一個項目編輯時剛打的字就遺失了。切換分頁用 `showTab(id)`，不要 `tab.click()`。
 - 觸控處理過後系統補送的 click，由 `ui.js` 最外層統一吃掉（`lastTouch`）。它會落在
   「換上來的」元素上（對話框剛開就被關掉），不要在個別按鈕各自處理。
+- 判斷換行一律用 `UI.isEnter(e)`：注音、倉頡選字時按的 Enter 不算，否則名稱打到一半就跳掉。
 - 手機新增項目後不要自動 focus 輸入框：鍵盤會蓋住結果。提示條不可擋住按鈕
   （`pointer-events: none`）。
 - 呼叫原生全螢幕後要**驗證真的進了全螢幕**（`toggleFullscreen` 的
@@ -128,9 +129,18 @@ node test/geo.test.js         # 執行單元測試（無相依）
 - 改位置一律走 `placeAt()`，再呼叫 `fillAltitudes(true)`；不要直接寫 `t.lat`／`t.lng`，
   也不要另外自己查海拔。查海拔固定用 z13（24 座山比對：z11 平均差 37 m、z12 25 m、
   z13 20 m，再放大不會更準）。
-- 點地圖只開資訊卡（`onMapTap`），按卡片上的按鈕才新增（`onPickAdd` → `addPlace`）。
+- 新增只有一張表單（`draft`／`renderDraft`）：座標一有，名稱、高度等欄位就出現在同一個框，
+  按「新增」（`addDraft`）才進清單。**不要改回「先加進清單、再跳到編輯區改」**，使用者反映過怪怪的。
+  座標不管從哪裡來（地圖資訊卡的 `onPickAdd`、GPS、設定我的位置時貼錯的）一律走 `startWith()`。
+- 打字途中不可以動輸入框以上的版面，也不要拉高面板（iOS 照原本的位置捲動，畫面會跳掉）；
+  等離開輸入框才 `showForm()`。`.stage.adding` 會讓面板蓋住整個畫面，切換分頁一定要 `lowerPanel()`。
+- 建議的名稱放在 placeholder（`defaultName`），不要直接填進欄位，不然要先刪掉才能打。
+  查到的海拔則直接填進去給人改；使用者自己填過（`altMine`）就不可以再蓋掉。
+- 重複一律用 `Parse.lookAlikes`（`near` 同一個地方、`around` 附近、`named` 同名）和 `Parse.twinIds`，
+  **只提醒，不可以自動略過、合併或刪除**。同一個地方但頻率不同是正常的（`freqDiffers`）。
 - 新增用的座標欄**不可動到「我的位置」**，按換行只收鍵盤。我的位置只由「GPS 定位」
-  「輸入座標」改。發生過：貼座標按換行後我的位置被移過去，新站臺就變成 0 m、0°。
+  「輸入座標」改；後者在最上面，想加站臺的人也會按到，所以對話框裡有「新增成站臺」。
+  發生過：貼座標按換行後我的位置被移過去，新站臺就變成 0 m、0°。
 - `Parse.parseLatLng` 看不懂就回 `null`，**不可猜**（曾把短網址解成緯度 0、經度 0）；
   原因由 `Parse.coordProblem` 說明。加新格式時，「不該解析」的例子也要補進測試。
 - 資料有變要更新畫面時用 `refreshSelected()`（不動地圖視野）；只有使用者自己選取時

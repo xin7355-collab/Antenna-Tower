@@ -271,17 +271,33 @@
     /** 提示「點一下地圖上的位置」（從面板的「在地圖上點選」過來時） */
     setPickHint(on) { this.$view.classList.toggle('map-picking', !!on); }
 
-    showPick(p, html) {
-      const L = this.L, ll = [p.lat, p.lng];
-      this.setPickHint(false);
-      this._pick = p;
-      if (this._pickMk) this._pickMk.setLatLng(ll);
+    /** 橘色的暫時標記：開著資訊卡的地點優先，其次是表單正在填的那個地點 */
+    _pin() {
+      const L = this.L, p = this._pick || this._draft;
+      if (!p) {
+        if (this._pickMk) this.map.removeLayer(this._pickMk);
+        this._pickMk = null;
+      } else if (this._pickMk) this._pickMk.setLatLng([p.lat, p.lng]);
       else {
-        this._pickMk = L.marker(ll, {
+        this._pickMk = L.marker([p.lat, p.lng], {
           interactive: false, zIndexOffset: 2000,
           icon: L.divIcon({ className: 'mk-wrap', html: '<i class="mk-pick"></i>', iconSize: null, iconAnchor: [0, 0] }),
         }).addTo(this.map);
       }
+    }
+
+    /** 表單正在填的地點（null = 沒有）。look：地圖開著又看不到那裡時，移過去 */
+    setDraft(p, look) {
+      this._draft = p;
+      this._pin();
+      if (p && look && !this.follow && this.$view.classList.contains('on') &&
+        !this.map.getBounds().contains([p.lat, p.lng])) this.map.panTo([p.lat, p.lng]);
+    }
+
+    showPick(p, html) {
+      this.setPickHint(false);
+      this._pick = p;
+      this._pin();
       this.$pickInfo.innerHTML = html;
       this.$pick.classList.add('on');
       // 別讓卡片蓋住剛點的位置：一般把地圖往上移；方向跟隨時地圖固定以我為中心，改把卡片放上面
@@ -300,7 +316,7 @@
     hidePick() {
       this._pick = null;
       this.$pick.classList.remove('on');
-      if (this._pickMk) { this.map.removeLayer(this._pickMk); this._pickMk = null; }
+      this._pin();
     }
 
     /** 選取目標時立刻畫一條「我 → 目標」的方向虛線（地形剖面算好前就有方向感） */

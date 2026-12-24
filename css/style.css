@@ -32,7 +32,22 @@ body { display: flex; flex-direction: column; background: #0e1116; color: #e8ecf
 
 /* 新增站臺／標註：選地點 → 看海拔和距離 → 決定加成什麼 */
 .add-box { background: #1a2029; border: 1px solid #2a313b; border-radius: 10px; padding: 10px; margin-top: 10px; }
-.add-title { font-weight: 700; }
+.add-title { font-weight: 700; display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+.add-box [hidden] { display: none; }
+/* 二選一的切換鈕 */
+.seg { display: inline-flex; margin-left: auto; border: 1px solid #333e4b; border-radius: 8px; overflow: hidden; }
+.seg button { background: #12171e; color: #9fb0c0; border: 0; padding: 5px 12px; font-size: 13px; cursor: pointer; }
+.seg button.on { background: #2f6fff; color: #fff; font-weight: 700; }
+.seg button.on[data-kind="marker"], .paste-btns #btn-add[data-kind="marker"] { background: #8a3d78; color: #fff; }
+/* 可能重複的提醒 */
+.add-dup { display: flex; align-items: center; gap: 8px; background: #33290f; border: 1px solid #6b5624; border-radius: 8px;
+  padding: 7px 8px 7px 10px; font-size: 12px; line-height: 1.5; color: #ffd88a; }
+.add-dup:empty { display: none; }
+.add-dup span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.add-dup .mini2 { flex: none; align-self: center; }
+#add-form { margin-top: 8px; }
+#add-form .ed-grid { margin-top: 8px; }
+#add-name::placeholder { color: #9fb0c0; }     /* 沒填就用的名稱：要看得清楚 */
 .add-src { display: flex; gap: 6px; margin-top: 6px; }
 .add-src button { flex: 1; background: #222a35; color: #cdd6df; border: 1px solid #333e4b; border-radius: 6px;
   padding: 6px; font-size: 12px; cursor: pointer; }
@@ -46,11 +61,15 @@ body { display: flex; flex-direction: column; background: #0e1116; color: #e8ecf
 .paste-row input { flex: 1; min-width: 0; background: #12171e; color: #e8ecf1; border: 1px solid #333e4b; border-radius: 6px; padding: 5px 8px; font-size: 12px; }
 .paste-btns { display: flex; gap: 6px; margin-top: 6px; }
 .paste-btns button { flex: 1; border: 0; border-radius: 6px; padding: 6px; font-size: 12px; cursor: pointer; }
-.paste-btns #btn-addstation, .mp-btns [data-k="station"] { background: #2f6fff; color: #fff; border: 1px solid #2f6fff; }
+.paste-btns #btn-add { flex: 2; background: #2f6fff; color: #fff; font-weight: 700; }
+.paste-btns #btn-addcancel { background: #222a35; color: #cdd6df; border: 1px solid #333e4b; }
+.mp-btns [data-k="station"] { background: #2f6fff; color: #fff; border: 1px solid #2f6fff; }
 
 /* 目標：在現場最常用，所以緊接在「我的位置」下面 */
 .aim-box { background: #1a2029; border: 1px solid #2a313b; border-radius: 10px; padding: 10px; margin-top: 10px; }
-.aim-pick { display: flex; align-items: center; gap: 8px; font-weight: 700; white-space: nowrap; }
+.aim-top { display: flex; align-items: center; gap: 6px; }
+.aim-top .mini2 { flex: none; align-self: center; }
+.aim-pick { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; font-weight: 700; white-space: nowrap; }
 .aim-pick select { flex: 1; min-width: 0; background: #12171e; color: #e8ecf1; border: 1px solid #333e4b; border-radius: 6px; padding: 5px 8px; }
 .aim-hint { font-size: 12px; color: #ffe27a; line-height: 1.5; margin-top: 7px; }
 .aim-hint:empty { display: none; }
@@ -268,6 +287,14 @@ body.ar-full-active { overflow: hidden; }
   .stage { grid-template-columns: 1fr; grid-template-rows: 55% 45%; }
   .panel { border-left: 0; border-top: 1px solid #2a313b; }
 }
+/* 直拿時面板只有半個螢幕高，填表單要捲來捲去、按鈕也看不到：填的時候把面板拉高到整個畫面。
+   地圖和 AR 的大小不變（面板只是蓋上去），填完就恢復 */
+@media (max-width: 820px) and (orientation: portrait) {
+  .stage { position: relative; }
+  .stage.adding .panel { position: absolute; inset: 0; z-index: 1200; border-top: 0; animation: panel-up .2s ease-out; }
+}
+@keyframes panel-up { from { transform: translateY(55%); } }
+@media (prefers-reduced-motion: reduce) { .stage.adding .panel { animation: none; } }
 /* 小手機橫拿：上下堆疊只剩一條縫，改成左右 */
 @media (min-width: 600px) and (max-width: 820px) and (orientation: landscape) {
   .stage { grid-template-columns: 1fr 290px; grid-template-rows: minmax(0, 1fr); }
@@ -358,7 +385,7 @@ body.ar-full-active { overflow: hidden; }
 .tgt-group i { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
 .tgt-group b { margin-left: auto; color: #6b7a89; font-weight: 600; }
 
-.paste-btns #btn-addmarker, .mp-btns [data-k="marker"] { background: #4a2a44; color: #ffc8ef; border: 1px solid #7a4470; }
+.mp-btns [data-k="marker"] { background: #4a2a44; color: #ffc8ef; border: 1px solid #7a4470; }
 
 /* ===== 山體輪廓 ===== */
 .skyline-box { background: #1a2029; border: 1px solid #2a313b; border-radius: 10px; padding: 10px; margin-bottom: 10px; }

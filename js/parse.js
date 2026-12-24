@@ -6,6 +6,7 @@
  *   parseStations(文字, 檔名) → { stations, markers, me?, settings?, groups?, mode, skipped }
  *     mode：'replace' = JSON 備份（可以整個換掉）、'append' = CSV/GPX 清單（只能加進去）
  *   mergePlaces(現有, 新增) → 併起來，重複的略過
+ *   lookAlikes(清單, 項目) → 可能重複的，只提醒不略過（唯一用到 geo.js 的地方）
  * 檔案可能是別人給的或手改過的：每一筆都先整理成 App 認得的樣子，壞的丟掉並計數。
  */
 (function (global) {
@@ -469,6 +470,66 @@
     return { ...parseCSV(t), mode: 'append' };
   }
 
+  /** 比對名稱用：全形半形、台／臺、空白、大小寫不同，都當成同一個名稱 */
+  const nameKey = (s) => String(s == null ? '' : s).normalize('NFKC').replace(/\s+/g, '').replace(/台/g, '臺').toLowerCase();
+
+  // 多近算「同一個地方」。標註常常一個山頭放好幾個（停車、水源、架設點），放寬會一直提醒
+  const spotM = (t) => (t.type === 'marker' ? 15 : 100);
+  const AROUND_M = 500;
+  function freqDiffers(a, b) {
+    const x = Number(a.freqMHz) || 0, y = Number(b.freqMHz) || 0;
+    return !!x && !!y && Math.abs(x - y) > 1e-3;
+  }
+
+  /**
+   * 清單裡跟 t 可能重複的（自己不算），每筆 { t, d: 公尺, freqDiffers }，近的在前。只供提醒，不可以拿來自動略過：
+   * near 同一個地方　·　around 附近（座標來源不同，同一個站臺差個一兩百公尺很常見）　·　named 名稱一樣但不在同一個地方
+   * freqDiffers = 兩邊都有填頻率而且不同，同一個站臺有兩個頻率是正常的。
+   */
+  function lookAlikes(list, t) {
+    const key = nameKey(t.name), r = spotM(t);
+    const all = (list || []).filter((x) => x !== t && (t.id == null || x.id !== t.id))
+      .map((x) => ({ t: x, d: global.Geo.distance(t, x), freqDiffers: freqDiffers(x, t) })).sort((a, b) => a.d - b.d);
+    return { near: all.filter((x) => x.d <= r), around: all.filter((x) => x.d > r && x.d <= AROUND_M),
+      named: all.filter((x) => x.d > r && !!key && nameKey(x.t.name) === key) };
+  }
+
+  /** 清單裡彼此在同一個地方、頻率也沒有不同的 → 代號的集合（在清單上標出來用） */
+  function twinIds(list) {
+    const out = new Set(), s = [...list].sort((a, b) => a.lat - b.lat);
+    s.forEach((a, i) => {
+      for (let j = i + 1; j < s.length && s[j].lat - a.lat < 0.001; j++) {      // 100 公尺約 0.0009 度，再遠就不用看了
+        const b = s[j];
+        if (!freqDiffers(a, b) && global.Geo.distance(a, b) <= Math.min(spotM(a), spotM(b))) out.add(a.id).add(b.id);
+      }
+    });
+    return out;
+  }
+
+  // 名稱和座標之間的標點與「座標」「北緯」「Lat」這類字，不是名稱的一部分
+  const NAME_TAIL = new RegExp('(?:[\\s:：,，、;；=@|/(（[【<「"-]|[座坐]標|[南北][緯纬]|[東西东][經经]|[經经][緯纬]度|[經经緯纬]度?|' +
+    'gps|lat(?:itude)?|lon(?:gitude)?|lng|(?:^|[\\s:：,，(（])[nsew])$', 'i');
+
+  /**
+   * 「合歡山中繼台 24.142, 121.276」這樣連名稱一起貼上，或 Google 地圖的完整網址，取出裡面的名稱；
+   * 沒有就回空字串。只拿來當預設名稱，使用者看得到也改得掉。
+   */
+  function nameIn(str) {
+    const s = String(str == null ? '' : str).trim(), place = /\/place\/([^/@?#]+)/.exec(s);
+    let name = '';
+    if (place) {
+      try { name = decodeURIComponent(place[1].replace(/\+/g, ' ')); } catch (_) { return ''; }
+      if (parseLatLng(name)) return '';                 // 自己放的大頭針，「名稱」就是座標
+    } else if (!/:\/\/|^geo:/i.test(s)) {
+      const m = /^(.*?)[-+]?\d{1,3}(?:\.\d{2,}|\s*[°度˚º])/.exec(s);
+      name = m ? m[1] : '';
+    }
+    for (let cutOff = name.replace(NAME_TAIL, ''); cutOff !== name; cutOff = name.replace(NAME_TAIL, '')) name = cutOff;
+    name = name.replace(/^(?:站[臺台]|名稱|站名|地點|name)\s*[:：]\s*/i, '').trim();
+    if (name.length > 30 || /^(?:我的|目前|現在)?(?:位置|地點|定位)$/.test(name)) return '';
+    return /[a-z\u3400-\u9fff]/i.test(name) ? name : '';
+  }
+
   global.Parse = { parseStations, parseCSV, parseGPX, parseLatLng, parseCoordComponent, coordProblem,
-    decodeText, cleanSettings, mergePlaces };
+    decodeText, cleanSettings, mergePlaces, lookAlikes, twinIds, nameIn };
 })(typeof window !== 'undefined' ? window : globalThis);
