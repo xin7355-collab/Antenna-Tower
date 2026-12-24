@@ -211,8 +211,18 @@
   // 距離小於這個值就當成「同一個地方」：方位、仰角、路徑分析都沒有意義
   const SAME_PLACE_M = 30;
 
+  /**
+   * GPS 給的位置（acc = 誤差半徑，公尺）和「我的位置」比一比：
+   * 'same' 人就在那裡、'away' 人在別處、'vague' 定位太粗略，分不出來
+   */
+  function comparePlace(me, fix) {
+    const acc = fix.acc > 0 ? fix.acc : 0;
+    if (distance(me, fix) > Math.max(200, acc * 1.5)) return 'away';
+    return acc > 300 ? 'vague' : 'same';
+  }
+
   global.Geo = {
-    R_EARTH, C_LIGHT, K_DEFAULT, SAME_PLACE_M,
+    R_EARTH, C_LIGHT, K_DEFAULT, SAME_PLACE_M, comparePlace,
     toRad, toDeg,
     distance, bearing, compass8, compass16,
     destination, samplePath,

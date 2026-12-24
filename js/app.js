@@ -64,35 +64,47 @@
     if (global.Groups) Groups.learn(allTargets());
   }
 
-  // 設定我的位置：立即更新畫面，高程與遮蔽在背景補上（不卡 UI）
-  function setMyLocation(lat, lng) {
-    placeAt(state.me, lat, lng);
-    state.me.at = Date.now();               // 哪時候的位置：放久了要提醒
+  /**
+   * 設定我的位置：立即更新畫面，高程與遮蔽在背景補上（不卡 UI）。
+   * @param p         { lat, lng, alt }，alt 是 GPS 給的海拔（可省）
+   * @param opts.gps  GPS 剛給的，不是自己輸入的　　opts.stay 只差一點點，地圖不要跳過去
+   */
+  function setMyLocation(p, opts = {}) {
+    const me = state.me;
+    placeAt(me, p.lat, p.lng);
+    // 山上沒有網路就查不到地形高度，仰角會整個算不出來：先用 GPS 的（差個幾十公尺），連上線再換掉
+    if (me.alt == null && p.alt != null) { me.alt = Math.round(p.alt); me.altSrc = 'gps'; }
+    me.at = Date.now();                     // 哪時候的位置：放久了要提醒
+    me.gps = !!opts.gps;                    // 跟著 GPS 走的，人移動了就直接換；自己輸入的要先問
+    me.seen = opts.gps ? me.at : null;      // GPS 上次說「人就在這裡」是什麼時候
+    keptAt = '';
     reanalyze();
     dropOldSkyline();
     saveState();
-    mapView.focus(state.me);
+    if (!opts.stay) mapView.focus(me);
     if (autoSel) autoPick(); else refreshSelected(true);      // 立刻反應
     fillAltitudes(true);
   }
 
-  /** 山體輪廓只適用算的那個地點；移動超過 300 m 就作廢，只是重新定位一次則留著 */
+  /** 山體輪廓只適用算的那個地點：移動超過 300 m 就重畫（以前只是默默消失），只是重新定位一次則留著 */
   function dropOldSkyline() {
-    if (state.skyline && !(Geo.distance(state.skyline.at, state.me) < 300)) clearSkyline();
+    if (!state.skyline || Geo.distance(state.skyline.at, state.me) < 300) return;
+    clearSkyline();
+    computeSkyline(true);
   }
 
   // ---- 海拔補查 ----------------------------------------------------------
   // alt = null 代表「還不知道」。以前新項目先填 0 再背景查，查不到就永遠是 0：
   // 看起來像真的在海平面，仰角也跟著算錯，HUD 還會說「已對準」。現在不知道就顯示
   // 「查詢中／未知」，並自動重試（隔一段時間、恢復連線、回到 App），也能手動重查。
-  // altSrc 記來源：'dem' 查到的、'user' 自己填的（填 0 也算數，不會被改掉）。
+  // altSrc 記來源：'dem' 查到的、'user' 自己填的（填 0 也算數，不會被改掉）、'gps' 手機給的（暫用，只有我的位置）。
   const ALT_RETRY_MS = [15000, 60000, 180000];
   const altJobs = new Map();   // id -> 正在查的位置；查到一半被移走，舊結果就作廢
   let altTimer = null, altTry = 0;
 
   const posKey = (t) => `${t.lat},${t.lng}`;
   // 我的位置沒有欄位可以自己改海拔，沒有來源的就是舊版留下的，可能還是上一個地點的，重查一次
-  const wantsAlt = (t) => t.alt == null || (t.type === 'me' && !t.altSrc);
+  const wantsAlt = (t) => t.alt == null || (t.type === 'me' && (!t.altSrc || t.altSrc === 'gps'));
 
   /** 把一個項目放到新位置：舊地點的海拔不能沿用（自己填的，微調座標時保留） */
   function placeAt(t, lat, lng) {
@@ -145,7 +157,7 @@
         if (selected) refreshSelected(); else render();
       }
     }
-    const left = [state.me, ...allTargets()].some((t) => t.alt == null && !altJobs.has(t.id));
+    const left = [state.me, ...allTargets()].some((t) => wantsAlt(t) && !altJobs.has(t.id));
     clearTimeout(altTimer);
     if (left && altTry < ALT_RETRY_MS.length) altTimer = setTimeout(fillAltitudes, ALT_RETRY_MS[altTry++]);
   }
@@ -253,6 +265,7 @@
   function render() {
     learnGroups();
     checkViewshed();
+    state.placeNote = placeNote();
     mapView.render(state);
     arView.render(state);
     renderPanel();
@@ -558,7 +571,9 @@
       const id = Groups.groupIdOf(t);
       counts.set(id, (counts.get(id) || 0) + 1);
     });
-    const hidden = state.settings.hiddenGroups || [];
+    const hidden = state.settings.hiddenGroups || [], n = [...counts.keys()].filter((id) => hidden.includes(id)).length;
+    setHtml(document.getElementById('grp-off'), n ? `已隱藏 ${n} 組` : '');
+    document.getElementById('btn-showall').hidden = !n;
     const rows = Groups.all()
       .filter((g) => counts.has(g.id))
       .map((g) => {
@@ -568,6 +583,13 @@
           `<i style="background:${g.color}"></i>${esc(g.name)}<b>${counts.get(g.id)}</b></button>`;
       });
     setHtml(el, rows.join('') || '<span class="gf-empty">尚無資料</span>');     // 點擊由外層處理，見 bindControls
+  }
+
+  function showAllGroups() {
+    state.settings.hiddenGroups = [];
+    saveState();
+    refreshSelected();
+    UI.toast('已全部顯示', 'ok');
   }
 
   function toggleGroup(id) {
@@ -690,7 +712,8 @@
     let html = '';
     if (t && t.type !== 'me') {
       const d = Geo.distance(state.me, t);
-      html = d < Geo.SAME_PLACE_M ? '📍 就在「我的位置」，沒有方向可以對準'
+      html = d < Geo.SAME_PLACE_M ? (seenHere() ? '📍 你就在這裡，沒有方向可以對準。請選別的目標'
+        : '📍 就在「我的位置」，沒有方向可以對準<button data-act="relocate" class="mini2">我不在這裡，用 GPS 定位</button>')
         : `${look(Geo.bearing(state.me, t), aimElev(t))}　距離 ${Geo.fmtDistance(d)}`;
     } else if (sky) html = look(sky.az, sky.alt) + (sky.alt < 0 ? '　現在在地平線下，看不到' : '');
     setHtml(document.getElementById('aim-hint'), html);
@@ -736,8 +759,8 @@
       mapView.clearPath();
       clearProfile();
       setBrief('');
-      if (here) info.innerHTML = `<span class="warn">「${esc(target.name)}」和「我的位置」是同一點，距離 0、沒有方向，無法分析路徑。<br>` +
-        '如果你人不在那裡，是「我的位置」還停在這：</span><br><button data-act="relocate" class="mini2">📍 GPS 重新定位</button>';
+      if (here) info.innerHTML = `<span class="warn">「${esc(target.name)}」和「我的位置」是同一點，距離 0、沒有方向，無法分析路徑。` +
+        (seenHere() ? '</span>' : '<br>如果你人不在那裡，是「我的位置」還停在這：</span><br><button data-act="relocate" class="mini2">📍 GPS 重新定位</button>');
       else info.textContent = sky ? '選的是天體或衛星，沒有地面路徑可以分析。' : '選一個站臺開始…';
       return;
     }
@@ -868,18 +891,22 @@
 
   // ---- 山體輪廓（天際線） ------------------------------------------------
   // 沿著我的位置四周取地形，算出每個方位的稜線仰角，AR 就能把山形畫出來。
-  let computingSky = false;
-  async function computeSkyline() {
-    if (computingSky) return;
-    computingSky = true;
+  let computingSky = false, dropSky = false;   // dropSky：算到一半按了「清除」，結果不要了
+  /** auto：不是使用者按的（我移動了，原本的作廢），算好直接換上，不要把分頁切走 */
+  async function computeSkyline(auto) {
+    if (computingSky) return;                  // 算到一半移動了，下面會接著重算
+    computingSky = true; dropSky = false;
+    const from = { lat: state.me.lat, lng: state.me.lng }, moved = () => Geo.distance(from, state.me) >= 300;
     const btn = document.getElementById('btn-skyline');
     const el = document.getElementById('skyline-status');
     if (btn) btn.disabled = true;
+    if (el) el.textContent = auto ? '⏳ 位置變了，重畫山形中…' : '⏳ 取地形中…';
     try {
       let retrying = '';
       const sl = await Elevation.computeSkyline({ ...state.me }, {
         eyeHeight: state.me.antenna || 2,
         onProgress: (done, total) => {
+          if (dropSky) return;
           const pct = Math.round((done / total) * 100);
           if (el) el.textContent = pct < 90 || retrying
             ? `⏳ 取地形中… ${pct}%${retrying}`
@@ -889,27 +916,32 @@
           retrying = status === 429
             ? `（服務忙碌，${Math.round(waitMs / 1000)} 秒後自動重試 ${n}）`
             : `（連線不順，重試 ${n}）`;
-          if (el) el.textContent = `⏳ 取地形中…${retrying}`;
+          if (el && !dropSky) el.textContent = `⏳ 取地形中…${retrying}`;
         },
       });
-      if (Geo.distance(sl.at, state.me) >= 300) throw new Error('計算途中「我的位置」變了，請再按一次「畫出輪廓」');
-      state.skyline = sl;
-      saveSkyline();        // 存起來，下次開 App 不必再抓一次
-      const peaks = Elevation.skylinePeaks(sl.points);
-      const partial = sl.coverage < 0.999;
-      const range = sl.rangeKm ? `、看到 ${sl.rangeKm} km` : '';
-      if (el) el.innerHTML = partial
-        ? `<span class="warn">◐ 已畫出部分輪廓（${Math.round(sl.coverage * 100)}% 方位資料完整、` +
-          `${peaks.length} 座山頭）。稍後再按一次可補齊剩下的。</span>`
-        : `<span class="ok">✓ 已畫出山體輪廓（${sl.points.length} 個方位${range}、` +
-          `找到 ${peaks.length} 座山頭）</span>`;
-      showTab('view-ar');
-      arView.render(state);
+      if (!moved() && !dropSky) {
+        adoptSkyline(sl, el);
+        if (!auto) showTab('view-ar');
+      }
     } catch (err) {
-      if (el) el.innerHTML = `<span class="warn">⚠️ 山體輪廓沒有算出來：${esc(err.message)}</span>`;
+      if (el && !dropSky) el.innerHTML = `<span class="warn">⚠️ 山體輪廓沒有算出來：${esc(err.message)}</span>`;
     }
     if (btn) btn.disabled = false;
     computingSky = false;
+    if (moved() && !dropSky) computeSkyline(auto);
+  }
+
+  function adoptSkyline(sl, el) {
+    state.skyline = sl;
+    saveSkyline();        // 存起來，下次開 App 不必再抓一次
+    const peaks = Elevation.skylinePeaks(sl.points);
+    const range = sl.rangeKm ? `、看到 ${sl.rangeKm} km` : '';
+    if (el) el.innerHTML = sl.coverage < 0.999
+      ? `<span class="warn">◐ 已畫出部分輪廓（${Math.round(sl.coverage * 100)}% 方位資料完整、` +
+        `${peaks.length} 座山頭）。稍後再按一次可補齊剩下的。</span>`
+      : `<span class="ok">✓ 已畫出山體輪廓（${sl.points.length} 個方位${range}、` +
+        `找到 ${peaks.length} 座山頭）</span>`;
+    arView.render(state);
   }
 
   function clearSkyline() {
@@ -1012,27 +1044,120 @@
     renderPicker(visible);
     renderAim();
 
-    document.getElementById('me-coord').textContent =
-      `${state.me.lat.toFixed(4)}, ${state.me.lng.toFixed(4)} · ` +
-      `${state.me.alt != null ? `海拔 ${state.me.alt}m` : altPending(state.me)} · 天線 ${state.me.antenna}m`;
-    document.getElementById('me-warn').textContent = meWarning();
+    const me = state.me, doubt = meDoubt();
+    document.getElementById('me-coord').textContent = `${me.lat.toFixed(4)}, ${me.lng.toFixed(4)} · ` +
+      `${me.alt != null ? `海拔${me.altSrc === 'gps' ? '約' : ''} ${me.alt}m` : altPending(me)} · 天線 ${me.antenna}m` +
+      (me.seen ? ` · GPS ${clock(me.seen)}` : me.gps === false ? ' · 自己輸入的' : '');
+    document.getElementById('me-warn').textContent = doubt ? doubt[0] : '';
   }
 
-  /** 「我的位置」可能不對的提醒。所有距離、方位、仰角都從它算起，它錯了全部都會錯 */
-  function meWarning() {
-    const me = state.me, tell = '請按「GPS 定位」更新。';
+  /** AR 畫面上也要講：開著羅盤的人看的是上面，不會捲下來看「我的位置」那一格 */
+  function placeNote() {
+    if (checking) return { t: '📍 正在用 GPS 核對你的位置…' };
+    const doubt = meDoubt();
+    return doubt && { t: doubt[1], warn: true };
+  }
+
+  /** 時刻；不是今天的話加上日期 */
+  function clock(ms) {
+    const d = new Date(ms), hm = `${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}`;
+    return d.toDateString() === new Date().toDateString() ? hm : `${d.getMonth() + 1}/${d.getDate()} ${hm}`;
+  }
+
+  // ---- 「我的位置」對不對 --------------------------------------------------
+  // 距離、方位、仰角全部從它算起，它錯了就全部都錯，而畫面上看起來只是「怪怪的」。
+  const FRESH_H = 12;
+  let keptAt = '';                           // 使用者說「就是要從這裡算」的那個位置；重開 App 會再問一次
+  let checking = false, noGps = false;       // 核對中、沒有定位權限（這次開著就不再自動問）
+
+  /** GPS 確認過人就在這裡（而且還沒過太久） */
+  const seenHere = () => Date.now() - (state.me.seen || 0) < FRESH_H * 3600e3;
+
+  /** 「我的位置」可能不對：[面板上的說明, AR 畫面上的短句]；沒有疑問就回傳 null */
+  function meDoubt() {
+    const me = state.me, tell = '請按「GPS 定位」更新。', unsure = '⚠ 「我的位置」可能不對，方向會跟著錯';
+    if (keptAt === posKey(me)) {
+      return ['⚠ 你人不在這裡，方向和距離是從這個位置算的。要換成你站的地方，請按「GPS 定位」。', '⚠ 方向從「我的位置」算，你人不在那裡'];
+    }
+    if (seenHere()) return null;
     // 自己加的地點跟我重疊：多半是「我的位置」被設成了那個地點
     const twin = allTargets().find((t) => t.custom && Geo.distance(me, t) < Geo.SAME_PLACE_M);
-    if (twin) return `⚠ 和「${twin.name}」是同一點。如果你人不在那裡，${tell}`;
-    if (!me.at && Geo.distance(me, S.me) < 1) return `⚠ 現在用的是範例位置（臺東），${tell}`;
-    const h = me.at ? (Date.now() - me.at) / 3600e3 : 0;
-    return h < 12 ? '' : `⚠ 這是 ${h < 48 ? `${Math.round(h)} 小時` : `${Math.round(h / 24)} 天`}前的位置，如果你已經移動，${tell}`;
+    if (twin) return [`⚠ 和「${twin.name}」是同一點。如果你人不在那裡，${tell}`, unsure];
+    if (!me.at && Geo.distance(me, S.me) < 1) return [`⚠ 現在用的是範例位置（臺東），${tell}`, unsure];
+    const h = me.at ? (Date.now() - (me.seen || me.at)) / 3600e3 : 0;
+    return h < FRESH_H ? null
+      : [`⚠ 這是 ${h < 48 ? `${Math.round(h)} 小時` : `${Math.round(h / 24)} 天`}前的位置，如果你已經移動，${tell}`, unsure];
+  }
+
+  /** 核對的結果有變：面板和 AR 上的說明一起換 */
+  function showPlace() {
+    state.placeNote = placeNote();
+    renderPanel();
+    arView.render(state);
+  }
+
+  /** 對話框開著、正在打字、或表單填到一半：這時候不要跳別的東西出來，也不要重新載入 */
+  const engaged = () => !!document.querySelector('.ui-modal') || mapView.picking || draft.open || !!$('paste-coord').value ||
+    /^(INPUT|TEXTAREA|SELECT)$/.test((document.activeElement || {}).tagName || '');
+
+  /**
+   * 開羅盤就是要對準實景，方向一定要從人站的地方算起，所以順便用 GPS 核對一次。以前只用一行字提醒，
+   * 結果我的位置一直停在別的站臺：選那個站臺說「就在你的位置」，選別的方向也不對。
+   * 沒有權限或等不到訊號就算了，不要吵人，面板和 AR 上本來就有提醒。
+   */
+  async function checkPlace() {
+    const key = posKey(state.me);
+    if (checking || noGps || Date.now() - (state.me.seen || 0) < 10 * 60e3) return;
+    checking = true;
+    showPlace();
+    const p = await gpsFix(120000).catch(() => null);
+    checking = false;
+    showPlace();
+    if (p && posKey(state.me) === key) settlePlace(p, true);
+  }
+
+  /**
+   * GPS 說的和「我的位置」一不一樣。一樣就記下來、不再提醒；不一樣的話，範例位置和本來就跟著 GPS 的
+   * 直接換掉，自己輸入的先問（可能是在家裡研究從某座山看出去的方向）。wait：等他手上的事做完再問
+   */
+  async function settlePlace(p, wait) {
+    const me = state.me, key = posKey(me), d = Geo.distance(me, p), since = Date.now(), fit = Geo.comparePlace(me, p);
+    if (fit === 'vague') return;
+    if (fit === 'same' && !(me.gps && d > Math.max(30, p.acc))) {
+      me.seen = since;
+      keptAt = '';
+      saveState();
+      refreshSelected();
+      return;
+    }
+    const auto = me.gps || (!me.at && Geo.distance(me, S.me) < 1);
+    if (!auto && keptAt === key) return;           // 這次開著已經說過不改了，不要再問
+    if (!auto) {
+      while (wait && engaged()) {
+        await new Promise((ok) => setTimeout(ok, 800));
+        if (posKey(state.me) !== key || Date.now() - since > 5 * 60e3) return;     // 自己改好了，或拖太久
+      }
+      const by = allTargets().map((t) => ({ t, d: Geo.distance(me, t) })).filter((x) => x.d < 200).sort((a, b) => a.d - b.d)[0];
+      const at = by ? `「${by.t.name}」` : '';
+      const use = await UI.modal({
+        title: `你人不在${at || '「我的位置」'}`, stack: true, cancelValue: false,
+        body: `「我的位置」現在設在${at || ` ${me.lat.toFixed(4)}, ${me.lng.toFixed(4)}`}，GPS 顯示你在離那裡 ${Geo.fmtDistance(d)} 的地方` +
+          `${p.acc > 200 ? `（誤差約 ±${Geo.fmtDistance(p.acc)}）` : ''}。方向和距離都從「我的位置」算起，不改的話，畫面會跟你眼前的對不起來。`,
+        buttons: [{ label: '改用我現在的位置', value: true, kind: 'primary' },
+          { label: at ? `不改，我要看從${at}出發的方向` : '不改，繼續用設定的位置', value: false }],
+      });
+      if (posKey(state.me) !== key) return;
+      if (!use) { keptAt = key; showPlace(); return; }
+    }
+    setMyLocation(p, { gps: true, stay: fit === 'same' });
+    if (fit === 'away') UI.toast(`已換成你現在的位置，誤差約 ±${Geo.fmtDistance(p.acc)}`, p.acc > 200 ? 'warn' : 'ok', 4500);
   }
 
   /**
    * 最上面的目標選單。清單在面板很下面，在現場換目標要捲很遠；用系統原生的選單，字大又好按。
    * 正開著選的時候不可以動它，iOS 會直接把選單關掉。
    */
+  const SHOW_ALL = '*show-all';
   function renderPicker(visible) {
     const el = document.getElementById('target-pick'), id = state.selectedId;
     if (document.activeElement === el) return;
@@ -1043,9 +1168,11 @@
         : `${Geo.fmtDistance(d)} ${Geo.compass8(Geo.bearing(state.me, t))}`}</option>`;
     };
     const near = (a, b) => Geo.distance(state.me, a) - Geo.distance(state.me, b);
+    const off = allTargets().length - visible.length;
     setHtml(el, '<option value="">— 請選擇 —</option>' + (sky ? `<option value="${esc(id)}">${esc(sky.name)}</option>` : '') +
       Groups.partition(visible).map(({ group, items }) =>
-        `<optgroup label="${esc(group.name)}">${items.slice().sort(near).map(opt).join('')}</optgroup>`).join(''));
+        `<optgroup label="${esc(group.name)}">${items.slice().sort(near).map(opt).join('')}</optgroup>`).join('') +
+      (off ? `<option value="${SHOW_ALL}">另外 ${off} 個被隱藏了，選這裡全部顯示</option>` : ''));
     el.value = id || '';
   }
 
@@ -1379,10 +1506,11 @@
 
     // 目標選單
     const pick = document.getElementById('target-pick');
-    pick.onchange = () => { const id = pick.value; pick.blur(); select(id || null); };
+    pick.onchange = () => { const id = pick.value; pick.blur(); if (id === SHOW_ALL) showAllGroups(); else select(id || null); };
     pick.onblur = () => renderPanel();              // 開著選單時跳過的更新，現在補上
     onTap('btn-path', () => scrollPanelTo(document.querySelector('.los-box')));
     onTap('btn-edit', revealEditor);
+    onTap('btn-showall', showAllGroups);
     onTap('group-filter', (e) => toggleGroup(e.target.closest('.gf').dataset.g), (e) => !!e.target.closest('.gf'));
 
     // 天文層
@@ -1440,7 +1568,7 @@
 
     // 山體輪廓
     onTap('btn-skyline', () => computeSkyline());
-    onTap('btn-skyline-clear', () => clearSkyline());
+    onTap('btn-skyline-clear', () => { dropSky = true; clearSkyline(); });
     document.getElementById('opt-sat').onchange = (e) => {
       state.settings.showSat = e.target.checked;
       saveState(); satTicker(true); render();
@@ -1528,10 +1656,10 @@
       if (v && v.add) { startWith(v.add, 'station'); return; }
       const ll = v && Parse.parseLatLng(v);
       if (!ll) return;
-      setMyLocation(ll.lat, ll.lng);
+      setMyLocation(ll);
       UI.toast('已更新我的位置', 'ok');
     });
-    onTap('los-status', locateMe, (e) => !!e.target.closest('[data-act="relocate"]'));
+    ['los-status', 'aim-hint'].forEach((id) => onTap(id, locateMe, (e) => !!e.target.closest('[data-act="relocate"]')));
     onTap('editor', () => fillAltitudes(true), (e) => !!e.target.closest('[data-act="realt"]'));
 
     bindAddForm();
@@ -1606,7 +1734,7 @@
     S.upgrade([...d.stations, ...d.markers]);           // 舊備份裡的範例座標也換成正確的，才比得出重複
     adoptGroups(d.groups);
     if (replace) {
-      if (d.me) { delete state.me.altSrc; delete state.me.at; Object.assign(state.me, d.me); }
+      if (d.me) { ['altSrc', 'at', 'gps', 'seen'].forEach((k) => delete state.me[k]); Object.assign(state.me, d.me); }
       if (d.settings) Object.assign(state.settings, Parse.cleanSettings(d.settings, defaults()));
     }
     const idsOf = (list) => list.map((x) => x.id), hadMk = replace ? [] : state.markers, hadSt = replace ? [] : state.stations;
@@ -1721,7 +1849,8 @@
   /** 一個地點的白話說明：座標、海拔、離我多遠、在誰旁邊（by），以及會讓結果看起來很怪的情況 */
   function placeInfo(p, altTxt, by) {
     const d = Geo.distance(state.me, p), b = Geo.bearing(state.me, p), here = d < Geo.SAME_PLACE_M;
-    const warn = here ? '這裡就是「我的位置」，加進去距離會是 0、沒有方向可對準'
+    const warn = here ? (seenHere() ? '你就在這裡，加進去距離會是 0、沒有方向可以對準'
+      : '「我的位置」也設在這裡，所以距離會是 0。如果你人不在這裡，請按最上面的「GPS 定位」')
       : d > 1000e3 ? '離你非常遠，請確認座標有沒有貼錯' : '';
     return [`<b>${p.lat.toFixed(5)}, ${p.lng.toFixed(5)}</b>`,
       [altTxt, here ? '' : `距我 ${Geo.fmtDistance(d)}　·　${Math.round(b)}° ${Geo.compass8(b)}`,
@@ -1958,7 +2087,12 @@
       renderDraft();
     }));
     onTap('btn-pickmap', pickOnMap);
-    onTap('btn-fillgps', async () => { const p = await locate('btn-fillgps'); if (p) startWith(coordText(p)); });
+    onTap('btn-fillgps', async () => {
+      const p = await locate($('btn-fillgps'));
+      if (!p) return;
+      await settlePlace(p);                        // 都知道人在哪裡了，「我的位置」不對就順便改，不然會顯示離我好幾十公里
+      startWith(coordText(p));
+    });
     onTap('add-dup', (e) => {
       const t = findEntity(e.target.closest('[data-id]').dataset.id);
       closeForm();
@@ -1971,35 +2105,37 @@
   }
 
   // ---- 定位 --------------------------------------------------------------
-  /** 取得 GPS 位置；失敗會說明原因並回傳 null。btnId：等待時要顯示「定位中」的按鈕 */
-  function locate(btnId) {
-    const btn = document.getElementById(btnId);
-    if (btn.disabled) return Promise.resolve(null);
-    if (!navigator.geolocation) { UI.alert('無法定位', '這個瀏覽器不支援定位，請改用貼上座標。'); return Promise.resolve(null); }
-    const label = btn.textContent;
-    btn.disabled = true; btn.textContent = '定位中…';
-    return new Promise((resolve) => {
-      let over = false;
-      const done = (v) => { over = true; clearTimeout(guard); btn.disabled = false; btn.textContent = label; resolve(v); };
-      const fail = (err) => {
-        if (over) return;
-        done(null);
-        UI.alert('定位失敗', err && err.code === 1
-          ? '沒有位置權限。iPhone 請到「設定 → 隱私權與安全性 → 定位服務」，把「Safari 網站」（若有列出「塔臺對準儀」也一樣）設為「使用 App 期間」並開啟「精確位置」，再回來按一次。'
-          : '等不到定位訊號。請到戶外或窗邊再試一次，或改用貼上座標。');
-      };
-      // 有些情況（例如權限視窗被關掉）成功和失敗都不會回報，按鈕不可以一直卡在「定位中」
-      const guard = setTimeout(fail, 40000);
+  /** 跟手機要一次 GPS 位置 { lat, lng, acc, alt }，不碰畫面。拿不到就丟出 { code }：1 = 沒有權限、0 = 不支援 */
+  function gpsFix(limit) {
+    return new Promise((ok, no) => {
+      if (!navigator.geolocation) { no({ code: 0 }); return; }
+      // 有些情況（例如權限視窗被關掉）成功和失敗都不會回報，不可以一直等下去
+      const guard = setTimeout(() => no({ code: 3 }), limit);
       navigator.geolocation.getCurrentPosition(
-        (p) => { if (!over) done({ lat: p.coords.latitude, lng: p.coords.longitude, acc: p.coords.accuracy }); },
-        fail, { enableHighAccuracy: true, timeout: 15000, maximumAge: 5000 });
+        ({ coords: c }) => { clearTimeout(guard); noGps = false; ok({ lat: c.latitude, lng: c.longitude, acc: c.accuracy, alt: c.altitude }); },
+        (err) => { clearTimeout(guard); noGps = !!err && err.code === 1; no(err || {}); },
+        { enableHighAccuracy: true, timeout: 15000, maximumAge: 5000 });
     });
   }
 
-  async function locateMe() {
-    const p = await locate('btn-locate');
+  /** 使用者按了定位的按鈕：等待時按鈕寫「定位中」，失敗會說明原因並回傳 null */
+  async function locate(btn) {
+    if (btn.disabled) return null;
+    const label = btn.textContent;
+    let p = null, why = null;
+    btn.disabled = true; btn.textContent = '定位中…';
+    try { p = await gpsFix(40000); } catch (err) { why = err; }
+    btn.disabled = false; btn.textContent = label;
+    if (why) UI.alert('定位失敗', why.code === 0 ? '這個瀏覽器不支援定位，請改用貼上座標。' : why.code === 1
+      ? '沒有位置權限。iPhone 請到「設定 → 隱私權與安全性 → 定位服務」，把「Safari 網站」（若有列出「塔臺對準儀」也一樣）設為「使用 App 期間」並開啟「精確位置」，再回來按一次。'
+      : '等不到定位訊號。請到戶外或窗邊再試一次，或改用貼上座標。');
+    return p;
+  }
+
+  async function locateMe(e) {
+    const p = await locate(e.target.closest('button'));
     if (!p) return;
-    setMyLocation(p.lat, p.lng);
+    setMyLocation(p, { gps: true });
     if (p.acc > 200) {
       UI.alert('已定位，但很粗略', `誤差約 ±${Geo.fmtDistance(p.acc)}，方位會跟著偏。請確認「精確位置」有開，或到戶外再按一次。`);
     } else UI.toast(`已定位，誤差約 ±${Math.round(p.acc)} m`, 'ok');
@@ -2010,6 +2146,7 @@
     onSelect: (id) => select(id),
     // 羅盤方位 → 地圖（我的位置扇形、方向跟隨旋轉）
     onHeading: (h) => { if (mapView.setHeading) mapView.setHeading(h); },
+    onSensorOn: () => checkPlace(),
     onSensorOff: () => { if (mapView.setFollow) mapView.setFollow(false); },
     // 地圖上的指北針：北朝上 ⇄ 方向跟隨（需要羅盤，沒開就順便開）
     onCompassTap: async () => {
@@ -2076,17 +2213,21 @@
       fillAltitudes(true);
       if (draft.alt === null) lookAlt();
       if (findEntity(state.selectedId) && !state.analysisById[state.selectedId]) refreshSelected();   // 上次沒網路、分析失敗的
-      else renderPanel();                                     // 「幾小時前的位置」這種提醒會隨時間變
+      else showPlace();                                       // 「幾小時前的位置」這種提醒會隨時間變
     };
     global.addEventListener('online', retry);
-    document.addEventListener('visibilitychange', () => { if (!document.hidden) retry(); });
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) return;
+      retry();
+      if (arView.usingSensor) checkPlace();                     // 放進口袋走了一段再拿出來
+    });
     // 沿用上次存下來的輪廓時要講清楚，免得以為是這次算的
     if (state.skyline) {
       const el = document.getElementById('skyline-status');
       // 舊版輪廓（每 3.75° 一個方位、沒有遮擋資料）會把遠山畫矮，提醒重算
       if (el) el.innerHTML = state.skyline.bp
         ? `<span class="ok">✓ 已沿用上次算好的山體輪廓` +
-          `（${state.skyline.points.length} 個方位）。位置有變或想重算就按「畫出輪廓」。</span>`
+          `（${state.skyline.points.length} 個方位）。移動了會自動重畫。</span>`
         : `<span class="warn">◐ 沿用的是舊版山體輪廓（較粗略，遠山會偏矮）。` +
           `請按「畫出輪廓」重算一次。</span>`;
     }
@@ -2095,9 +2236,7 @@
     // 自動更新：使用中（羅盤、相機、對話框、打字）不打斷，只顯示提示列
     if (global.Updater) {
       Updater.init({
-        busy: () => arView.usingSensor || arView.camOn || !!document.querySelector('.ui-modal') ||
-          mapView.picking || draft.open || !!document.getElementById('paste-coord').value ||      // 新增到一半
-          /^(INPUT|TEXTAREA|SELECT)$/.test((document.activeElement || {}).tagName || ''),
+        busy: () => arView.usingSensor || arView.camOn || engaged(),
       });
     }
     global.APP_OK = true;                      // 走到這裡表示這一版開得起來：不必改用備份，也才可以存成備份

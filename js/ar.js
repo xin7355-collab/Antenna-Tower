@@ -157,10 +157,10 @@
         <video class="ar-cam" playsinline autoplay muted style="display:none"></video>
         <div class="ar-sky"></div>
         <div class="ar-horizon"></div>
-        <svg class="ar-skyline" preserveAspectRatio="none"></svg>
-        <div class="ar-compass"></div>
         <svg class="ar-ecliptic" preserveAspectRatio="none"></svg>
         <svg class="ar-constel" preserveAspectRatio="none"></svg>
+        <svg class="ar-skyline" preserveAspectRatio="none"></svg>
+        <div class="ar-compass"></div>
         <div class="ar-labels"></div>
         <svg class="ar-aim" preserveAspectRatio="none"></svg>
         <div class="ar-crosshair">+</div>
@@ -409,7 +409,7 @@
           maxMag: st.settings.starMag != null ? st.settings.starMag : 2.2,
           constellations: !!st.settings.showConstellations,
         }),
-        ecliptic: Sky.eclipticPath(date, me.lat, me.lng, 5),
+        ecliptic: Sky.eclipticPath(date, me.lat, me.lng, 1),
         cons: st.settings.showConstellations ? Sky.constellationLines(date, me.lat, me.lng) : [],
       };
       this._skyCache = { key, val };
@@ -549,6 +549,7 @@
         heading: this.heading,
       });
       if (!a) return false;
+      const first = !this._gotOrient;
       this._gotOrient = true;
       this._relative = a.relative;
       // 開羅盤時不夾仰角：畫面要如實反映手機朝向，夾住反而會跟實景脫節
@@ -562,6 +563,7 @@
       this._paint();
       // 地圖的方向跟隨：手機平放時要看「畫面上方」指向哪，不是鏡頭朝哪
       if (a.calibrated && this.h.onHeading) this.h.onHeading(a.mapHeading);
+      if (first && this.h.onSensorOn) this.h.onSensorOn();
       return a.calibrated;
     }
 
@@ -664,7 +666,7 @@
     _tap(clientX, clientY) {
       const r = this.root.getBoundingClientRect();
       const x = clientX - r.left, y = clientY - r.top;
-      const targets = (this._placed || []).filter((c) => c.kind !== 'sky-con');
+      const targets = (this._placed || []).filter((c) => c.kind !== 'sky-con' && c.kind !== 'sky-ecl');
       // 先看有沒有直接點在標籤框內（標籤錨點在底部中央，往上約 40px）
       let hit = targets.find((c) =>
         Math.abs(x - c.xl) <= c.w / 2 + 6 && y <= c.b + 8 && y >= c.b - 46);
@@ -767,9 +769,10 @@
           kind: t.type, selected, status, stick: true, custom: !!t.custom, behind,
           x: pt.x, y: pt.y, foot: footAt(brg), gcolor,
           sub: behind ? '被山擋住 · ' + sub : sub,
-          // 看得到的優先佔位置；被擋住的在擁擠時讓出來
+          // 看得到的優先佔位置；被擋住的在擁擠時讓出來。山峰也要排在星星、星座（1e5～2e5）前面：
+          // 這是對準山頭用的，以前一顆貼著稜線的星星就會把後面兩座山的名字擠掉
           prio: (selected ? 1e9 : 0)
-            + (t.type === 'station' ? 1e6 : isMarker ? 5e5 : 0)
+            + (t.type === 'station' ? 1e6 : isMarker ? 5e5 : 4e5)
             + (behind ? -4e5 : 0)
             + tgtTop - dist / 1000,
           readout: () => this._geoReadout(t, dist, brg, elev, blocked, behind),
@@ -779,14 +782,21 @@
 
       // 1b) 天文層（太陽/月亮/行星/星星）+ 黃道線
       if (st.settings.showSky && global.Sky) {
-        const sky = this._skyData(st, me);
-        this._paintEcliptic(sky.ecliptic, proj, W, H);
+        const sky = this._skyData(st, me), sun = sky.objs.find((o) => o.type === 'sun');
+        // 白天看不到星星：名字還是標（有人就是要知道方向），但位置不夠時最先讓開
+        const faint = sun && sun.alt > -1 ? -1e6 : 0;
+        const ridge = (az) => (E && E.skylineElevAt(sl, az)) || 0;
+        const line = this._paintEcliptic(sky.ecliptic, proj, W, H, ridge);
+        if (line) {
+          cand.push({ id: 'ecliptic', name: '黃道', kind: 'sky-ecl', selected: false, stick: false,
+            x: line.x, y: line.y, sub: '太陽、月亮、行星走的路線', prio: 5e4 + faint });
+        }
         // 星座連線（北斗七星、獵戶座…）＋ 星座名稱標籤
         if (st.settings.showConstellations) {
           const cons = sky.cons;
           this._paintConstellations(cons, proj, W, H);
           cons.forEach((c) => {
-            if (c.label.alt < 0) return;
+            if (c.label.alt < ridge(c.label.az)) return;
             const pt = proj(c.label.az, c.label.alt);
             if (!onScreen(pt, 0, 0)) return;
             cand.push({
@@ -794,7 +804,7 @@
               x: pt.x, y: pt.y,
               // 排在所有恆星之上（亮星最高約 1.03e5）：星座名是整組的抬頭，
               // 被其中一顆星的名字擠掉的話就白畫了。行星(2e5)仍優先於它。
-              sub: '星座', prio: 1.5e5,
+              sub: '星座', prio: 1.5e5 + faint,
               readout: () => `<div class="ro-name">${c.name}</div><div class="ro-line">星座 / 星群連線</div>`,
               color: '#9ad0ff',
             });
@@ -806,8 +816,9 @@
           if (o.alt < -2) return;                        // 地平線下不畫
           const pt = proj(o.az, o.alt);
           if (!onScreen(pt, 30, 30)) return;
-          const selected = o.id === st.selectedId;
-          const pr = o.type === 'sun' || o.type === 'moon' ? 5e5 : o.type === 'planet' ? 2e5 : 1e5 - (o.mag || 0) * 1000;
+          const selected = o.id === st.selectedId, star = o.type === 'star';
+          if (star && !selected && o.alt < ridge(o.az)) return;       // 在山後面
+          const pr = o.type === 'sun' || o.type === 'moon' ? 5e5 : faint + (star ? 1e5 - (o.mag || 0) * 1000 : 2e5);
           cand.push({
             id: o.id, name: o.name, kind: 'sky-' + o.type, selected, stick: false,
             x: pt.x, y: pt.y,
@@ -852,11 +863,11 @@
         c.xl = Math.max(half, Math.min(W - half, c.x));
         c.b = c.selected ? c.y - RING : c.y;      // 標籤下緣：選中的要讓開瞄準圈，不然第二行會被蓋住
       });
-      // HUD、方向箭頭、按鈕也佔位置：標籤壓在底下只露半截反而看不懂，乾脆不畫。
+      // HUD、方向箭頭、按鈕也佔位置：標籤壓在底下、或超出上下緣只露半截，反而看不懂，乾脆不畫。
       // HUD 要先畫好才知道它佔多大。
       this._blocks = [];
       this._paintAimHud(this._aimOf(st, me), proj);
-      const covered = (c) => this._blocks.some((b) =>
+      const covered = (c) => c.b < 40 || c.b > H + 4 || this._blocks.some((b) =>
         c.xl + c.w / 2 > b.l && c.xl - c.w / 2 < b.r && c.b + 2 > b.t && c.b - 42 < b.b);
       const placed = [];
       cand.sort((a, b) => b.prio - a.prio).forEach((c) => {
@@ -935,7 +946,8 @@
     // 對準 HUD：把手機當成天線對準器，即時比對「目前朝向」與「目標仰角/方位」
     _paintAimHud(aim, proj) {
       const W = this.root.clientWidth, H = this.root.clientHeight;
-      const status = this._sensorNote(!!aim), on = this.usingSensor;
+      const here = !!aim && aim.dist != null && aim.dist < Geo.SAME_PLACE_M;
+      const status = this._sensorNote(!!aim, here), on = this.usingSensor;
       const layout = [W, H, on, this.camOn, this.isFullscreen, status];     // 會影響版面大小的條件
       if (!aim && !status) {
         this.$aimhud.style.display = 'none'; this.$dir.style.display = 'none';
@@ -953,7 +965,7 @@
       const name = esc(aim.name);
       // 目標就在我的位置上：沒有「哪個方向」可言。硬算會變成方位 0°、仰角 90°，
       // 叫人對著天頂轉，看起來就像羅盤壞掉。
-      if (aim.dist != null && aim.dist < Geo.SAME_PLACE_M) {
+      if (here) {
         this.$dir.style.display = 'none';
         show(`<div class="hud-name">📍 ${name} 就在你的位置</div>` +
           (on ? `<div class="hud-row">手機朝向 <b>${Math.round(this.heading) % 360}° ${Geo.compass8(this.heading)}</b>` +
@@ -1019,11 +1031,13 @@
       return (t.type === 'me' ? '你的' : '') + (f && f.has(t.id) ? '海拔未知' : '海拔查詢中');
     }
 
-    /** HUD 底部的一行說明：目前的方位可不可以相信。hasAim：有沒有選目標 */
-    _sensorNote(hasAim) {
+    /** HUD 底部的一行說明：目前的方位可不可以相信。hasAim：有沒有選目標；here：目標就在我的位置上 */
+    _sensorNote(hasAim, here) {
+      const place = this.state.placeNote;
       let t = '', warn = true;
       if (!this.usingSensor) {
         if (this.camOn) t = '⚠ 羅盤還沒開，標籤不會對到實景，請按 🧭 羅盤';
+        else if (here) t = place && place.warn ? place.t : '';
         else if (hasAim && this.touch) { t = '按 🧭 羅盤，就會帶你轉過去'; warn = false; }
       } else if (!this._gotOrient) t = '等待感測器資料…';
       else if (this._relative) t = '⚠ 此裝置沒有電子羅盤，方位僅供參考';
@@ -1031,7 +1045,7 @@
       else if (this.tracker.poor) {
         const acc = this.tracker.accuracy;
         t = `⚠ 羅盤受干擾${acc != null ? `（誤差約 ±${Math.round(acc)}°）` : ''}：遠離金屬、畫 8 字`;
-      }
+      } else if (place) { t = place.t; warn = !!place.warn; }      // 方向是從「我的位置」算的，它不對就全部不對
       return t ? `<div class="hud-note${warn ? ' hud-warn' : ''}">${t}</div>` : '';
     }
 
@@ -1226,18 +1240,30 @@
       this.$constel.innerHTML = parts.join('');
     }
 
-    // 畫黃道線（在視野內的連續段）
-    _paintEcliptic(pts, proj, W, H) {
-      let d = '', pen = false;
-      pts.forEach((p) => {
-        const q = p.alt > -20 ? proj(p.az, p.alt) : { front: false };
-        if (q.front && q.x > -W && q.x < 2 * W && q.y > -H && q.y < 2 * H) {
-          d += (pen ? 'L' : 'M') + q.x.toFixed(1) + ' ' + q.y.toFixed(1) + ' ';
-          pen = true;
-        } else { pen = false; }
-      });
+    /**
+     * 黃道線，地平線以上才畫（以前會穿過整片山體）；山稜後面的由山體蓋住。ridge(方位) = 稜線仰角。
+     * 回傳看得到的線上離畫面中央最近的一點，用來標名稱：沒有名稱的虛線看不懂是什麼。
+     */
+    _paintEcliptic(pts, proj, W, H, ridge) {
+      let d = '', drawn = -1, best = null, bd = Infinity;
+      for (let i = 1; i < pts.length; i++) {
+        const a = pts[i - 1], b = pts[i];
+        if (a.alt < 0 || b.alt < 0) continue;
+        const p = proj(a.az, a.alt), q = proj(b.az, b.alt);
+        if (!p.front || !q.front || Math.max(p.x, q.x) < 0 || Math.min(p.x, q.x) > W ||
+          Math.max(p.y, q.y) < 0 || Math.min(p.y, q.y) > H) continue;
+        // 相連的接成同一條，虛線的間隔才會連續
+        d += (drawn === i - 1 ? '' : `M${p.x.toFixed(1)} ${p.y.toFixed(1)}`) + `L${q.x.toFixed(1)} ${q.y.toFixed(1)}`;
+        drawn = i;
+        if (a.alt < ridge(a.az) || b.alt < ridge(b.az)) continue;
+        const vx = q.x - p.x, vy = q.y - p.y;
+        const k = Math.max(0, Math.min(1, ((W / 2 - p.x) * vx + (H / 2 - p.y) * vy) / (vx * vx + vy * vy || 1)));
+        const x = p.x + vx * k, y = p.y + vy * k, far = Math.hypot(x - W / 2, y - H / 2);
+        if (far < bd && x > 0 && x < W && y > 44 && y < H) { bd = far; best = { x, y }; }     // 上面要留名稱的位置
+      }
       this.$ecliptic.setAttribute('viewBox', `0 0 ${W} ${H}`);
       this.$ecliptic.innerHTML = d ? `<path d="${d}" fill="none" stroke="#e0a94a" stroke-width="2" stroke-dasharray="2 4" opacity="0.8"/>` : '';
+      return best;
     }
   }
 

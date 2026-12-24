@@ -70,8 +70,11 @@
     d.body.appendChild(bar);
   }
 
-  /** @param manual 使用者自己按「檢查更新」：不受間隔限制，並回報結果 */
-  async function check(manual) {
+  /**
+   * @param manual 使用者自己按「檢查更新」：不受間隔限制，並回報結果
+   * @param hold   有新版也先不要自動換，只顯示提示列
+   */
+  async function check(manual, hold) {
     if (!isStamped(build)) { if (manual) UI.toast('本機預覽，沒有版本資訊', '', 2500); return; }
     if (!manual && Date.now() - last < 60e3) return;
     last = Date.now();
@@ -88,7 +91,7 @@
       if (why) UI.toast(why, 'warn', 4500);
       return;
     }
-    if (decide(build, info.build, busyFn(), tried()) === 'auto' && !(await apply(info.build, true))) return;
+    if (decide(build, info.build, hold || busyFn(), tried()) === 'auto' && !(await apply(info.build, true))) return;
     showBar();
   }
 
@@ -109,7 +112,9 @@
     d.addEventListener('visibilitychange', () => { if (!d.hidden) check(); });
     global.addEventListener('pageshow', (e) => { if (e.persisted) check(); });
     setInterval(() => { if (!d.hidden) check(); }, 30 * 60e3);
-    check();
+    // 剛改用備份，代表訊號太弱或新版開不起來。馬上又去換，只會再空白十幾秒、再跳回備份；
+    // 先讓他用，下次回到 App 再自動換
+    check(false, !!global.APP_COPY);
   }
 
   global.Updater = { init, check, decide, isStamped };

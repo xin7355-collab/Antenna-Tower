@@ -40,6 +40,15 @@ console.log('geo — 距離/方位/座標');
   ok('compass8(315)=西北', Geo.compass8(315) === '西北');
 }
 
+console.log('geo — GPS 核對我的位置');
+{
+  const me = { lat: 24.2954, lng: 121.04 }, at = (north, acc) => Geo.comparePlace(me, { lat: me.lat + north / 111195, lng: me.lng, acc });
+  ok('差一百多公尺算同一個地方，差得更多就不是', at(120, 15) === 'same' && at(260, 15) === 'away');
+  ok('定位誤差大，門檻跟著放寬', at(260, 200) === 'same' && at(320, 200) === 'away');
+  ok('只有粗略位置：差幾公里看不出來，差很遠還是看得出來', at(5000, 4000) === 'vague' && at(40000, 4000) === 'away');
+  ok('沒有誤差資料時照距離判斷', at(100) === 'same' && at(1000, null) === 'away');
+}
+
 console.log('geo — 仰角/曲率/視距/菲涅耳');
 {
   ok('目標較高 → 仰角為正', Geo.elevationAngle(100, 2000, 20000, true) > 0);

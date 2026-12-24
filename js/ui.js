@@ -35,18 +35,29 @@
     if (e.isTrusted && Date.now() - lastTouch < 700) { e.stopPropagation(); e.preventDefault(); }
   }, true);
 
+  // 面板還在滑的時候用手指按停，Android 照樣送出 touchstart/touchend，手指又沒移動，就會變成
+  // 「點了」底下的東西（實測每次都會關掉一個群組）。落指時那一塊還在捲動，就只是要它停下來。
+  // 連續捲動好幾次才算還在滑：程式把畫面捲到定位、內容變高變矮，只會有一兩次，之後馬上點要有效。
+  let rolled = null, rolledAt = 0, rolls = 0;
+  doc.addEventListener('scroll', (e) => {
+    const now = Date.now();
+    rolls = rolled === e.target && now - rolledAt < 100 ? rolls + 1 : 1;
+    rolled = e.target; rolledAt = now;
+  }, { capture: true, passive: true });
+  const rolling = (el) => rolls > 3 && Date.now() - rolledAt < 100 && rolled.contains(el);
+
   /**
    * 可靠的「點一下」綁定。
    * iOS（尤其是加入主畫面的獨立模式）對「觸控 → 合成 click」的轉換不可靠，
    * 動態插入的浮層按鈕常常按了沒反應。這裡直接聽 touchend 觸發動作
    * （並 preventDefault 阻止合成 click 造成雙觸發），click 留給滑鼠/鍵盤。
-   * 手指有明顯位移（>12px，是在捲動）就不觸發。
+   * 手指有明顯位移（>12px，是在捲動）、或只是把滑動中的面板按停，都不觸發。
    */
   function bindTap(el, fn, when) {
-    let sx = 0, sy = 0, movedFar = false;
+    let sx = 0, sy = 0, movedFar = false, stopping = false;
     el.addEventListener('touchstart', (e) => {
       const t = e.touches[0];
-      sx = t.clientX; sy = t.clientY; movedFar = false;
+      sx = t.clientX; sy = t.clientY; movedFar = false; stopping = rolling(e.target);
     }, { passive: true });
     el.addEventListener('touchmove', (e) => {
       const t = e.touches[0];
@@ -59,7 +70,7 @@
       if (when && !when(e)) return;
       lastTouch = Date.now();
       if (e.cancelable) e.preventDefault();
-      fn(e);
+      if (!stopping) fn(e);
     });
     el.addEventListener('click', (e) => {
       if (when && !when(e)) return;
